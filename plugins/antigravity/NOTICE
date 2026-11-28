@@ -1,0 +1,39 @@
+Antigravity plugin for Claude Code
+Copyright 2026 Spice AI, Inc. and contributors
+
+This product is a derivative work of the "Codex plugin for Claude Code"
+originally developed by OpenAI and published at:
+
+    https://github.com/openai/codex-plugin-cc
+
+Original copyright notice from that project (retained as required by
+Apache License 2.0, Section 4):
+
+    Copyright 2026 OpenAI
+
+It was derived by way of Spice AI's Grok plugin for Claude Code
+(https://github.com/spiceai/grok-plugin-cc), itself a derivative of the
+same work.
+
+Modifications in this repository include, without limitation: retargeting
+the plugin from the Codex CLI to the Antigravity CLI (`agy`); renaming the
+plugin surface, package, and marketplace identity; replacing the Codex
+app-server integration with Antigravity headless mode (stream-json over
+stdin) under a per-run permission policy; and updating documentation,
+hooks, skills, tests, and evals accordingly. Modified files carry those
+changes relative to the original work.
+
+Antigravity, Gemini, and Google are trademarks of Google LLC. This plugin
+is not affiliated with or endorsed by Google.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.

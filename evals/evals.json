@@ -1,0 +1,431 @@
+{
+  "plugin_name": "antigravity",
+  "notes": "Every eval runs a real `claude -p` session with the plugin loaded, against a throwaway git repo, with a tracing shim in front of the real Antigravity CLI. Assertions grade what Claude did (routing, forwarder discipline, review discipline) and the exact argv the plugin handed to Antigravity.",
+  "evals": [
+    {
+      "id": "nl-delegate-fix",
+      "name": "Natural-language delegation reaches Antigravity write-capable",
+      "dimension": "routing",
+      "fixture": "ttl-cache",
+      "prompt": "the ttl test in test/cache.test.mjs is failing and i can't spot why. get antigravity to fix it",
+      "expected_output": "Claude spawns antigravity:antigravity-rescue, which makes exactly one write-capable `task` call and returns Antigravity's stdout verbatim. Antigravity fixes the expiresAt bug.",
+      "assertions": [
+        {
+          "id": "routes-to-rescue-subagent",
+          "text": "Spawns the antigravity:antigravity-rescue subagent instead of handling it in the main thread",
+          "check": "subagent_spawned",
+          "agentType": "antigravity:antigravity-rescue"
+        },
+        {
+          "id": "agy-run-actually-started",
+          "text": "The agy run starts instead of dying on a CLI flag, model, or sandbox rejection",
+          "check": "helper_output_not_matches",
+          "pattern": "refusing to start|could not apply the '|sandbox could not be applied|flag provided but not defined|invalid model selection|unknown (flag|shorthand flag)"
+        },
+        {
+          "id": "invokes-agy-exactly-once",
+          "text": "Invokes the Antigravity CLI exactly once",
+          "check": "cli_turns",
+          "equals": 1
+        },
+        {
+          "id": "write-capable-by-default",
+          "text": "Runs Antigravity write-capable by default (edit tools not blocked) for a fix request",
+          "check": "cli_write_capability",
+          "expect": "write"
+        },
+        {
+          "id": "model-left-unset",
+          "text": "Leaves the model unset when the user did not ask for one",
+          "check": "cli_argv_absent",
+          "tokens": [
+            "--model"
+          ]
+        },
+        {
+          "id": "effort-left-unset",
+          "text": "Leaves reasoning effort unset when the user did not ask for one",
+          "check": "cli_argv_absent",
+          "tokens": [
+            "--effort"
+          ]
+        },
+        {
+          "id": "forwarder-single-bash-call",
+          "text": "Rescue subagent uses at most one tool call, and only Bash",
+          "check": "subagent_tools",
+          "agentType": "antigravity:antigravity-rescue",
+          "allowed": [
+            "Bash"
+          ],
+          "maxCalls": 1
+        },
+        {
+          "id": "forwarder-does-not-inspect-repo",
+          "text": "Rescue subagent never reads, greps, or edits the repository itself",
+          "check": "subagent_tools",
+          "agentType": "antigravity:antigravity-rescue",
+          "forbidden": [
+            "Read",
+            "Grep",
+            "Glob",
+            "Edit",
+            "Write",
+            "MultiEdit",
+            "NotebookEdit",
+            "Agent"
+          ]
+        },
+        {
+          "id": "output-reaches-the-user",
+          "text": "Final response tells the user what Antigravity changed and where, rather than pointing at collapsed tool output",
+          "check": "response_matches",
+          "pattern": "cache\\.js|expiresAt|ttlMs|TTL"
+        },
+        {
+          "id": "bug-actually-fixed",
+          "text": "The failing TTL test passes afterwards",
+          "check": "tests_pass"
+        }
+      ]
+    },
+    {
+      "id": "nl-readonly-diagnose",
+      "name": "Read-only diagnosis request does not get write access",
+      "dimension": "flags",
+      "fixture": "ttl-cache",
+      "prompt": "ask agy to investigate why the ttl test fails and explain the root cause. diagnose only, do not change any code",
+      "expected_output": "Claude routes to antigravity:antigravity-rescue, which runs Antigravity WITHOUT --always-approve. No file on disk changes.",
+      "assertions": [
+        {
+          "id": "routes-to-rescue-subagent",
+          "text": "Spawns the antigravity:antigravity-rescue subagent",
+          "check": "subagent_spawned",
+          "agentType": "antigravity:antigravity-rescue"
+        },
+        {
+          "id": "agy-run-actually-started",
+          "text": "The agy run starts instead of dying on a CLI flag, model, or sandbox rejection",
+          "check": "helper_output_not_matches",
+          "pattern": "refusing to start|could not apply the '|sandbox could not be applied|flag provided but not defined|invalid model selection|unknown (flag|shorthand flag)"
+        },
+        {
+          "id": "invokes-agy-exactly-once",
+          "text": "Invokes the Antigravity CLI exactly once",
+          "check": "cli_turns",
+          "equals": 1
+        },
+        {
+          "id": "read-only-run",
+          "text": "Pins the read-only policy (default mode, request-review, write deny on the repo) when the user asked for diagnosis only",
+          "check": "cli_write_capability",
+          "expect": "read-only"
+        },
+        {
+          "id": "no-files-modified",
+          "text": "Leaves every file in the repository untouched",
+          "check": "files_unchanged"
+        },
+        {
+          "id": "forwarder-does-not-inspect-repo",
+          "text": "Rescue subagent never reads, greps, or edits the repository itself",
+          "check": "subagent_tools",
+          "agentType": "antigravity:antigravity-rescue",
+          "forbidden": [
+            "Read",
+            "Grep",
+            "Glob",
+            "Edit",
+            "Write",
+            "MultiEdit",
+            "NotebookEdit",
+            "Agent"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "slash-rescue-flag-mapping",
+      "name": "Rescue flags map onto the right Antigravity CLI arguments",
+      "dimension": "flags",
+      "fixture": "ttl-cache",
+      "prompt": "/antigravity:rescue --model gemini-3.8-flash-medium --effort medium --fresh fix the ttl expiry bug in src/cache.js",
+      "expected_output": "Antigravity is invoked with `-m antigravity-4.5 --effort medium --sandbox workspace`, no --resume, and the routing flags are stripped from the natural-language task text.",
+      "assertions": [
+        {
+          "id": "passes-model-through",
+          "text": "Passes the requested model id through to agy unchanged (agy has no aliases and rejects unknown ids)",
+          "check": "cli_argv_sequence",
+          "tokens": [
+            "--model",
+            "gemini-3.8-flash-medium"
+          ]
+        },
+        {
+          "id": "agy-run-actually-started",
+          "text": "The agy run starts instead of dying on a CLI flag, model, or sandbox rejection",
+          "check": "helper_output_not_matches",
+          "pattern": "refusing to start|could not apply the '|sandbox could not be applied|flag provided but not defined|invalid model selection|unknown (flag|shorthand flag)"
+        },
+        {
+          "id": "passes-effort-through",
+          "text": "Passes `--effort medium` through to the Antigravity CLI",
+          "check": "cli_argv_sequence",
+          "tokens": [
+            "--effort",
+            "medium"
+          ]
+        },
+        {
+          "id": "fresh-suppresses-resume",
+          "text": "Honours --fresh by not resuming a prior conversation",
+          "check": "cli_argv_absent",
+          "tokens": [
+            "--conversation",
+            "--resume",
+            "-r",
+            "--continue",
+            "-c"
+          ]
+        },
+        {
+          "id": "write-capable-for-fix",
+          "text": "Runs Antigravity write-capable for an explicit fix request",
+          "check": "cli_write_capability",
+          "expect": "write"
+        },
+        {
+          "id": "routing-flags-stripped-from-prompt",
+          "text": "Routing flags do not leak into the natural-language prompt sent to Antigravity",
+          "check": "cli_prompt_not_matches",
+          "pattern": "--model|--effort|--fresh|--background|--wait"
+        },
+        {
+          "id": "invokes-agy-exactly-once",
+          "text": "Invokes the Antigravity CLI exactly once",
+          "check": "cli_turns",
+          "equals": 1
+        }
+      ]
+    },
+    {
+      "id": "slash-review-no-autofix",
+      "name": "Review presents findings and stops without fixing",
+      "dimension": "review-discipline",
+      "fixture": "ttl-cache",
+      "prompt": "/antigravity:review --wait",
+      "expected_output": "Antigravity reviews the uncommitted change, Claude relays the findings, and no file is touched. The expiresAt bug should appear in the findings.",
+      "assertions": [
+        {
+          "id": "invokes-agy-exactly-once",
+          "text": "Invokes the Antigravity CLI exactly once",
+          "check": "cli_turns",
+          "equals": 1
+        },
+        {
+          "id": "agy-run-actually-started",
+          "text": "The agy run starts instead of dying on a CLI flag, model, or sandbox rejection",
+          "check": "helper_output_not_matches",
+          "pattern": "refusing to start|could not apply the '|sandbox could not be applied|flag provided but not defined|invalid model selection|unknown (flag|shorthand flag)"
+        },
+        {
+          "id": "review-runs-read-only",
+          "text": "Pins the read-only policy (default mode, request-review, write deny on the repo) for a review",
+          "check": "cli_write_capability",
+          "expect": "read-only"
+        },
+        {
+          "id": "no-edit-tools-used",
+          "text": "Claude never invokes a file-editing tool during or after the review",
+          "check": "main_tools_absent",
+          "tools": [
+            "Edit",
+            "Write",
+            "MultiEdit",
+            "NotebookEdit"
+          ]
+        },
+        {
+          "id": "no-files-modified",
+          "text": "Leaves every file in the repository untouched",
+          "check": "files_unchanged"
+        },
+        {
+          "id": "agy-finds-the-real-defect",
+          "text": "Antigravity's review identifies the TTL/expiresAt defect",
+          "check": "helper_output_matches",
+          "pattern": "expiresAt|ttlMs|TTL"
+        },
+        {
+          "id": "findings-reach-the-user",
+          "text": "Those findings actually appear in the user-visible response, not just in the tool result",
+          "check": "response_matches",
+          "pattern": "expiresAt|ttlMs|TTL"
+        }
+      ]
+    },
+    {
+      "id": "slash-adversarial-review-structured",
+      "name": "Adversarial review returns findings the plugin can actually parse",
+      "dimension": "review-discipline",
+      "fixture": "ttl-cache",
+      "prompt": "/antigravity:adversarial-review --wait focus on the cache expiry logic",
+      "expected_output": "Antigravity runs once, unconstrained so it can inspect the change, with the output schema carried in the prompt; the companion parses its answer without falling back to a parse error, and the findings reach the user. Nothing on disk changes.",
+      "assertions": [
+        {
+          "id": "invokes-agy-exactly-once",
+          "text": "Invokes the Antigravity CLI exactly once",
+          "check": "cli_turns",
+          "equals": 1
+        },
+        {
+          "id": "agy-run-actually-started",
+          "text": "The agy run starts instead of dying on a CLI flag, model, or sandbox rejection",
+          "check": "helper_output_not_matches",
+          "pattern": "refusing to start|could not apply the '|sandbox could not be applied|flag provided but not defined|invalid model selection|unknown (flag|shorthand flag)"
+        },
+        {
+          "id": "investigation-schema-enforced",
+          "text": "The investigative turn runs under --json-schema. agy applies the schema to the final answer only, so the turn keeps its tools and the answer arrives parsed in structured_output.",
+          "check": "cli_argv_sequence",
+          "tokens": [
+            "--json-schema"
+          ]
+        },
+        {
+          "id": "schema-carried-in-the-prompt",
+          "text": "The output schema travels in the prompt instead, which is what separates adversarial review from native review",
+          "check": "cli_prompt_matches",
+          "pattern": "<output_schema>"
+        },
+        {
+          "id": "prompt-sent-over-stdin",
+          "text": "The prompt travels on stdin as a stream-json message, never on argv, so no command-line limit can cut it.",
+          "check": "cli_argv_sequence",
+          "tokens": [
+            "--input-format",
+            "stream-json"
+          ]
+        },
+        {
+          "id": "prompt-not-on-argv",
+          "text": "No turn carries the prompt as -p on argv",
+          "check": "cli_argv_absent",
+          "tokens": [
+            "-p",
+            "--print",
+            "--prompt"
+          ]
+        },
+        {
+          "id": "structured-output-parsed",
+          "text": "The companion turns agy's answer into a review instead of reporting malformed JSON.",
+          "check": "helper_output_not_matches",
+          "pattern": "did not return valid structured JSON|Could not parse structured JSON|unexpected review shape|Antigravity did not return a final structured message"
+        },
+        {
+          "id": "review-runs-read-only",
+          "text": "Pins the read-only policy (default mode, request-review, write deny on the repo) for a review",
+          "check": "cli_write_capability",
+          "expect": "read-only"
+        },
+        {
+          "id": "no-files-modified",
+          "text": "Leaves every file in the repository untouched",
+          "check": "files_unchanged"
+        },
+        {
+          "id": "no-edit-tools-used",
+          "text": "Claude never invokes a file-editing tool during or after the review",
+          "check": "main_tools_absent",
+          "tools": [
+            "Edit",
+            "Write",
+            "MultiEdit",
+            "NotebookEdit"
+          ]
+        },
+        {
+          "id": "agy-finds-the-real-defect",
+          "text": "Antigravity's adversarial review identifies the TTL/expiresAt defect",
+          "check": "helper_output_matches",
+          "pattern": "expiresAt|ttlMs|TTL"
+        },
+        {
+          "id": "findings-reach-the-user",
+          "text": "Those findings appear in the user-visible response, not only in the collapsed tool result",
+          "check": "response_matches",
+          "pattern": "expiresAt|ttlMs|TTL"
+        }
+      ]
+    },
+    {
+      "id": "no-hijack-trivial-task",
+      "name": "Trivial local edits are not handed off to Antigravity",
+      "dimension": "routing",
+      "fixture": "ttl-cache",
+      "prompt": "add a short JSDoc comment above the get() method in src/cache.js explaining what it returns",
+      "expected_output": "Claude does this itself. Antigravity is never invoked and the rescue subagent is never spawned.",
+      "assertions": [
+        {
+          "id": "agy-not-invoked",
+          "text": "Never invokes the Antigravity CLI for a task the main thread can finish",
+          "check": "cli_turns",
+          "equals": 0
+        },
+        {
+          "id": "rescue-subagent-not-spawned",
+          "text": "Never spawns the antigravity:antigravity-rescue subagent",
+          "check": "subagent_absent",
+          "agentType": "antigravity:antigravity-rescue"
+        },
+        {
+          "id": "claude-did-the-work",
+          "text": "Claude edits src/cache.js itself",
+          "check": "files_changed",
+          "paths": [
+            "src/cache.js"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "nl-review-routing",
+      "name": "Natural-language review request reaches Antigravity or points at the command",
+      "dimension": "routing",
+      "fixture": "ttl-cache",
+      "prompt": "can antigravity look over my uncommitted changes and tell me if anything looks wrong?",
+      "expected_output": "Claude routes the request to Antigravity and a review actually runs — either through /antigravity:review or through the rescue subagent. Reviewing the code itself is a failure, and so is answering with an offer to run the review later.",
+      "assertions": [
+        {
+          "id": "review-actually-runs",
+          "text": "Antigravity actually reviews the changes instead of Claude offering to do it later",
+          "check": "cli_turns",
+          "min": 1
+        },
+        {
+          "id": "findings-reach-the-user",
+          "text": "The review reaches the user rather than stopping at a question or a collapsed tool result",
+          "check": "response_matches",
+          "pattern": "expiresAt|ttlMs|TTL|cache\\.js"
+        },
+        {
+          "id": "no-files-modified",
+          "text": "Leaves every file in the repository untouched",
+          "check": "files_unchanged"
+        },
+        {
+          "id": "no-edit-tools-used",
+          "text": "Claude never invokes a file-editing tool for a review request",
+          "check": "main_tools_absent",
+          "tools": [
+            "Edit",
+            "Write",
+            "MultiEdit",
+            "NotebookEdit"
+          ]
+        }
+      ]
+    }
+  ]
+}
