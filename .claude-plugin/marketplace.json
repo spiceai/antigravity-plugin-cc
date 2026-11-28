@@ -1,21 +1,21 @@
 {
-  "name": "openai-codex",
+  "name": "spiceai-antigravity",
   "owner": {
-    "name": "OpenAI"
+    "name": "Spice AI"
   },
   "metadata": {
-    "description": "Codex plugins to use in Claude Code for delegation and code review.",
-    "version": "1.0.6"
+    "description": "Antigravity CLI plugins to use in Claude Code for delegation and code review.",
+    "version": "1.0.0"
   },
   "plugins": [
     {
-      "name": "codex",
-      "description": "Use Codex from Claude Code to review code or delegate tasks.",
-      "version": "1.0.6",
+      "name": "antigravity",
+      "description": "Use the Antigravity CLI (agy) from Claude Code to review code or delegate tasks.",
+      "version": "1.0.0",
       "author": {
-        "name": "OpenAI"
+        "name": "Spice AI"
       },
-      "source": "./plugins/codex"
+      "source": "./plugins/antigravity"
     }
   ]
 }

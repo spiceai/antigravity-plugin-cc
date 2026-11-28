@@ -147,4 +147,7 @@ vite.config.ts.timestamp-*
 .vite/
 
 output/
-plugins/codex/.generated/
+plugins/antigravity/.generated/
+
+# Antigravity plugin eval run artifacts (real agy runs; not committed)
+evals/runs/

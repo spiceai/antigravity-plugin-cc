@@ -2,2258 +2,1037 @@ import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
-import { buildEnv, installFakeCodex } from "./fake-codex-fixture.mjs";
+import { buildEnv, installFakeAgy } from "./fake-agy-fixture.mjs";
 import { initGitRepo, makeTempDir, run } from "./helpers.mjs";
-import { loadBrokerSession, saveBrokerSession } from "../plugins/codex/scripts/lib/broker-lifecycle.mjs";
-import { resolveStateDir } from "../plugins/codex/scripts/lib/state.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const PLUGIN_ROOT = path.join(ROOT, "plugins", "codex");
-const SCRIPT = path.join(PLUGIN_ROOT, "scripts", "codex-companion.mjs");
+const PLUGIN_ROOT = path.join(ROOT, "plugins", "antigravity");
+const SCRIPT = path.join(PLUGIN_ROOT, "scripts", "antigravity-companion.mjs");
 const STOP_HOOK = path.join(PLUGIN_ROOT, "scripts", "stop-review-gate-hook.mjs");
 const SESSION_HOOK = path.join(PLUGIN_ROOT, "scripts", "session-lifecycle-hook.mjs");
+const RUNTIME = path.join(PLUGIN_ROOT, "scripts", "lib", "antigravity.mjs");
+const RENDER = path.join(PLUGIN_ROOT, "scripts", "lib", "render.mjs");
 
-async function waitFor(predicate, { timeoutMs = 5000, intervalMs = 50 } = {}) {
-  const start = Date.now();
-  while (Date.now() - start < timeoutMs) {
-    const value = await predicate();
-    if (value) {
-      return value;
-    }
-    await new Promise((resolve) => setTimeout(resolve, intervalMs));
-  }
-  throw new Error("Timed out waiting for condition.");
+function prepareRepo() {
+  const cwd = makeTempDir("agy-repo-");
+  initGitRepo(cwd);
+  fs.writeFileSync(path.join(cwd, "src-main.ts"), "export const x = 1;\n");
+  fs.mkdirSync(path.join(cwd, "src"), { recursive: true });
+  fs.writeFileSync(path.join(cwd, "src", "main.ts"), "export const x = 1;\n");
+  run("git", ["add", "."], { cwd });
+  run("git", ["commit", "-m", "init"], { cwd });
+  fs.writeFileSync(path.join(cwd, "src", "main.ts"), "export const x = 2;\n");
+  return cwd;
 }
 
-test("setup reports ready when fake codex is installed and authenticated", () => {
+/** Three modified files: over the inline threshold, so the diff is not in the prompt. */
+function prepareLightweightRepo() {
+  const cwd = makeTempDir("agy-repo-lite-");
+  initGitRepo(cwd);
+  for (const name of ["a.js", "b.js", "c.js"]) {
+    fs.writeFileSync(path.join(cwd, name), `export const value = "${name}-v1";\n`);
+  }
+  run("git", ["add", "."], { cwd });
+  run("git", ["commit", "-m", "init"], { cwd });
+  for (const name of ["a.js", "b.js", "c.js"]) {
+    fs.writeFileSync(path.join(cwd, name), `export const value = "${name}-v2";\n`);
+  }
+  return cwd;
+}
+
+function setupFake(behavior = "review-ok") {
   const binDir = makeTempDir();
-  installFakeCodex(binDir);
+  installFakeAgy(binDir, behavior);
+  const env = buildEnv(binDir);
+  const pluginData = makeTempDir("plugin-data-");
+  env.CLAUDE_PLUGIN_DATA = pluginData;
+  return { binDir, env, pluginData };
+}
 
-  const result = run("node", [SCRIPT, "setup", "--json"], {
-    cwd: ROOT,
-    env: buildEnv(binDir)
-  });
+function fakeState(binDir) {
+  return JSON.parse(fs.readFileSync(path.join(binDir, "fake-agy-state.json"), "utf8"));
+}
 
-  assert.equal(result.status, 0);
-  const payload = JSON.parse(result.stdout);
-  assert.equal(payload.ready, true);
-  assert.match(payload.codex.detail, /advanced runtime available/);
-  assert.equal(payload.sessionRuntime.mode, "direct");
-});
+/** argv of every headless turn, in order. */
+function agyRuns(binDir) {
+  return fakeState(binDir).argsHistory;
+}
 
-test("setup is ready without npm when Codex is already installed and authenticated", () => {
-  const binDir = makeTempDir();
-  installFakeCodex(binDir);
-  fs.symlinkSync(process.execPath, path.join(binDir, "node"));
+function storedJobs(pluginData) {
+  const stateRoot = path.join(pluginData, "state");
+  const stateDir = path.join(stateRoot, fs.readdirSync(stateRoot)[0]);
+  return JSON.parse(fs.readFileSync(path.join(stateDir, "state.json"), "utf8")).jobs;
+}
 
-  const result = run("node", [SCRIPT, "setup", "--json"], {
-    cwd: ROOT,
-    env: {
-      ...process.env,
-      PATH: binDir
-    }
-  });
+function realpath(target) {
+  return fs.realpathSync.native(target);
+}
+
+test("setup reports ready when agy is installed and signed in", () => {
+  const { env } = setupFake();
+
+  const result = run("node", [SCRIPT, "setup", "--json"], { cwd: ROOT, env });
 
   assert.equal(result.status, 0, result.stderr);
   const payload = JSON.parse(result.stdout);
   assert.equal(payload.ready, true);
-  assert.equal(payload.npm.available, false);
-  assert.equal(payload.codex.available, true);
+  assert.equal(payload.agy.available, true);
   assert.equal(payload.auth.loggedIn, true);
+  assert.equal(payload.auth.source, "agy models", "readiness comes from a real authenticated round trip");
+  assert.equal(payload.sessionRuntime.mode, "headless");
 });
 
-test("setup trusts app-server API key auth even when login status alone would fail", () => {
-  const binDir = makeTempDir();
-  installFakeCodex(binDir, "api-key-account-only");
-
-  const result = run("node", [SCRIPT, "setup", "--json"], {
+test("setup reports not ready when agy is missing", () => {
+  const emptyBin = makeTempDir();
+  // Keep node/npm discoverable, but ensure no `agy` binary is on PATH.
+  const nodeDir = path.dirname(process.execPath);
+  const result = run(process.execPath, [SCRIPT, "setup", "--json"], {
     cwd: ROOT,
-    env: buildEnv(binDir)
+    env: { ...process.env, PATH: `${emptyBin}${path.delimiter}${nodeDir}` }
   });
 
-  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.status, 0, `${result.stderr}\n${result.stdout}`);
   const payload = JSON.parse(result.stdout);
-  assert.equal(payload.ready, true);
-  assert.equal(payload.auth.loggedIn, true);
-  assert.equal(payload.auth.authMethod, "apiKey");
-  assert.equal(payload.auth.source, "app-server");
-  assert.match(payload.auth.detail, /API key configured \(unverified\)/);
+  assert.equal(payload.ready, false);
+  assert.equal(payload.agy.available, false);
+  assert.ok(payload.nextSteps.some((step) => /antigravity\.google\/cli\/install/.test(step)), "the official installer must be offered");
 });
 
-test("setup is ready when the active provider does not require OpenAI login", () => {
-  const binDir = makeTempDir();
-  installFakeCodex(binDir, "provider-no-auth");
+/**
+ * agy keeps its sign-in in the OS keychain, so there is no credentials file to
+ * sniff. A failed `agy models` is the signal that headless runs would fail too.
+ */
+test("setup reports not signed in when agy cannot list models", () => {
+  const { env } = setupFake("logged-out");
 
-  const result = run("node", [SCRIPT, "setup", "--json"], {
-    cwd: ROOT,
-    env: buildEnv(binDir)
-  });
-
-  assert.equal(result.status, 0, result.stderr);
-  const payload = JSON.parse(result.stdout);
-  assert.equal(payload.ready, true);
-  assert.equal(payload.auth.loggedIn, true);
-  assert.equal(payload.auth.authMethod, null);
-  assert.equal(payload.auth.source, "app-server");
-  assert.match(payload.auth.detail, /configured and does not require OpenAI authentication/i);
-});
-
-test("setup treats custom providers with app-server-ready config as ready", () => {
-  const binDir = makeTempDir();
-  installFakeCodex(binDir, "env-key-provider");
-
-  const result = run("node", [SCRIPT, "setup", "--json"], {
-    cwd: ROOT,
-    env: buildEnv(binDir)
-  });
-
-  assert.equal(result.status, 0, result.stderr);
-  const payload = JSON.parse(result.stdout);
-  assert.equal(payload.ready, true);
-  assert.equal(payload.auth.loggedIn, true);
-  assert.equal(payload.auth.authMethod, null);
-  assert.equal(payload.auth.source, "app-server");
-  assert.match(payload.auth.detail, /configured and does not require OpenAI authentication/i);
-});
-
-test("setup reports not ready when app-server config read fails", () => {
-  const binDir = makeTempDir();
-  installFakeCodex(binDir, "config-read-fails");
-
-  const result = run("node", [SCRIPT, "setup", "--json"], {
-    cwd: ROOT,
-    env: buildEnv(binDir)
-  });
+  const result = run("node", [SCRIPT, "setup", "--json"], { cwd: ROOT, env });
 
   assert.equal(result.status, 0, result.stderr);
   const payload = JSON.parse(result.stdout);
   assert.equal(payload.ready, false);
   assert.equal(payload.auth.loggedIn, false);
-  assert.equal(payload.auth.source, "app-server");
-  assert.match(payload.auth.detail, /config\/read failed for cwd/);
-});
-
-test("review renders a no-findings result from app-server review/start", () => {
-  const repo = makeTempDir();
-  const binDir = makeTempDir();
-  installFakeCodex(binDir);
-  initGitRepo(repo);
-  fs.mkdirSync(path.join(repo, "src"));
-  fs.writeFileSync(path.join(repo, "src", "app.js"), "export const value = 1;\n");
-  run("git", ["add", "src/app.js"], { cwd: repo });
-  run("git", ["commit", "-m", "init"], { cwd: repo });
-  fs.writeFileSync(path.join(repo, "src", "app.js"), "export const value = 2;\n");
-
-  const result = run("node", [SCRIPT, "review"], {
-    cwd: repo,
-    env: buildEnv(binDir)
-  });
-
-  assert.equal(result.status, 0);
-  assert.match(result.stdout, /Reviewed uncommitted changes/);
-  assert.match(result.stdout, /No material issues found/);
-});
-
-test("task runs when the active provider does not require OpenAI login", () => {
-  const repo = makeTempDir();
-  const binDir = makeTempDir();
-  installFakeCodex(binDir, "provider-no-auth");
-  initGitRepo(repo);
-  fs.writeFileSync(path.join(repo, "README.md"), "hello\n");
-  run("git", ["add", "README.md"], { cwd: repo });
-  run("git", ["commit", "-m", "init"], { cwd: repo });
-
-  const result = run("node", [SCRIPT, "task", "check auth preflight"], {
-    cwd: repo,
-    env: buildEnv(binDir)
-  });
-
-  assert.equal(result.status, 0, result.stderr);
-  assert.match(result.stdout, /Handled the requested task/);
-});
-
-test("task runs without auth preflight so Codex can refresh an expired session", () => {
-  const repo = makeTempDir();
-  const binDir = makeTempDir();
-  installFakeCodex(binDir, "refreshable-auth");
-  initGitRepo(repo);
-  fs.writeFileSync(path.join(repo, "README.md"), "hello\n");
-  run("git", ["add", "README.md"], { cwd: repo });
-  run("git", ["commit", "-m", "init"], { cwd: repo });
-
-  const result = run("node", [SCRIPT, "task", "check refreshable auth"], {
-    cwd: repo,
-    env: buildEnv(binDir)
-  });
-
-  assert.equal(result.status, 0, result.stderr);
-  assert.match(result.stdout, /Handled the requested task/);
-});
-
-test("transfer delegates the current Claude session directly to native import", () => {
-  const home = makeTempDir();
-  const repo = path.join(home, "repo");
-  const binDir = makeTempDir();
-  const sessionId = "sess-native-transfer";
-  fs.mkdirSync(repo, { recursive: true });
-  const projectDir = path.join(home, ".claude", "projects", "-repo");
-  const sourcePath = path.join(projectDir, `${sessionId}.jsonl`);
-  fs.mkdirSync(projectDir, { recursive: true });
-  installFakeCodex(binDir);
-  initGitRepo(repo);
-
-  fs.writeFileSync(
-    sourcePath,
-    [
-      { type: "custom-title", customTitle: "Native transfer" },
-      { type: "user", cwd: repo, message: { role: "user", content: "Initial request" } },
-      { type: "assistant", cwd: repo, message: { role: "assistant", content: "Initial answer" } },
-      { type: "user", cwd: repo, message: { role: "user", content: "/codex:transfer" } }
-    ].map((entry) => JSON.stringify(entry)).join("\n") + "\n",
-    "utf8"
+  assert.match(payload.auth.detail, /authentication required/);
+  assert.ok(payload.nextSteps.some((step) => /`!agy`/.test(step)));
+  assert.ok(
+    payload.nextSteps.some((step) => /GEMINI_API_KEY/.test(step) && /modelProvider/.test(step)),
+    "an API key only works with modelProvider set, and the guidance must say so"
   );
-  const result = run("node", [SCRIPT, "transfer", "--json"], {
-    cwd: repo,
-    env: {
-      ...buildEnv(binDir),
-      HOME: home,
-      CODEX_HOME: path.join(home, ".codex"),
-      CODEX_COMPANION_TRANSCRIPT_PATH: sourcePath
-    }
-  });
+});
 
+test("setup can enable and disable the review gate", () => {
+  const { env } = setupFake();
+  const cwd = prepareRepo();
+
+  let result = run("node", [SCRIPT, "setup", "--enable-review-gate", "--json"], { cwd, env });
   assert.equal(result.status, 0, result.stderr);
+  assert.equal(JSON.parse(result.stdout).reviewGateEnabled, true);
+
+  result = run("node", [SCRIPT, "setup", "--disable-review-gate", "--json"], { cwd, env });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(JSON.parse(result.stdout).reviewGateEnabled, false);
+});
+
+test("native review returns antigravity output for working tree changes", () => {
+  const { env } = setupFake("review-ok");
+  const cwd = prepareRepo();
+
+  const result = run("node", [SCRIPT, "review", "--json"], { cwd, env });
+  assert.equal(result.status, 0, result.stderr + result.stdout);
   const payload = JSON.parse(result.stdout);
-  const canonicalSourcePath = fs.realpathSync(sourcePath);
-  assert.equal(payload.threadId, "thr_1");
-  assert.equal(payload.resumeCommand, "codex resume thr_1");
-  assert.equal(payload.sourcePath, canonicalSourcePath);
-  assert.equal(payload.sessionId, sessionId);
+  assert.equal(payload.review, "Review");
+  assert.match(payload.antigravity.stdout, /Review|Findings|null check/i);
+  assert.ok(payload.threadId);
+});
 
-  const fakeState = JSON.parse(fs.readFileSync(path.join(binDir, "fake-codex-state.json"), "utf8"));
-  assert.equal(fakeState.threads.length, 1);
-  assert.equal(fakeState.threads[0].ephemeral, false);
-  assert.equal(fakeState.threads[0].name, "Native transfer");
-  assert.equal(fakeState.lastExternalAgentImport.sourcePath, canonicalSourcePath);
-  assert.deepEqual(
-    fakeState.threads[0].visibleMessages.map((message) => message.text),
-    ["Initial request", "Initial answer", "/codex:transfer"]
+test("adversarial review returns structured findings", () => {
+  const { env } = setupFake("review-ok");
+  const cwd = prepareRepo();
+
+  const result = run("node", [SCRIPT, "adversarial-review", "--json", "focus on auth"], { cwd, env });
+  assert.equal(result.status, 0, result.stderr + result.stdout);
+  const payload = JSON.parse(result.stdout);
+  assert.equal(payload.review, "Adversarial Review");
+  assert.equal(payload.parseError, null);
+  assert.equal(payload.result.findings.length, 1);
+});
+
+/**
+ * Every turn pins its own policy. A user whose settings say `always-proceed`
+ * or `accept-edits` must not get a review that can edit or execute freely, so
+ * the review's settings are explicit and complete, and its prompt never rides
+ * on argv.
+ */
+test("a review pins a read-only policy and sends its prompt over stdin", () => {
+  const { binDir, env } = setupFake("review-ok");
+  const cwd = prepareRepo();
+
+  const result = run("node", [SCRIPT, "adversarial-review", "--json"], { cwd, env });
+  assert.equal(result.status, 0, result.stderr + result.stdout);
+
+  const state = fakeState(binDir);
+  const [args] = state.argsHistory;
+  const [settings] = state.settingsHistory;
+  assert.deepEqual(args.slice(0, 4), ["--input-format", "stream-json", "--output-format", "stream-json"]);
+  assert.ok(!args.includes("-p"), "the prompt must not ride on argv");
+  assert.ok(args.includes("--sandbox"));
+  assert.ok(args.includes("--disable-slash-commands"), "prompt text must not be expanded into agy slash commands");
+  assert.ok(!args.includes("--mode"), "a review must not run in accept-edits or auto mode");
+  assert.ok(!args.includes("--dangerously-skip-permissions"));
+
+  assert.equal(settings.agentMode, "", "default mode: edits need approval, which headless mode denies");
+  assert.equal(settings.toolPermission, "request-review");
+  assert.ok(settings.permissions.deny.includes(`write_file(${realpath(cwd)})`), "writes to the repository are denied outright");
+  assert.ok(settings.permissions.allow.includes("command(git diff)"));
+  assert.ok(
+    settings.permissions.allow.every((rule) => !/command\((git (commit|checkout|reset|stash|push|add)|rm|mv|cp|npm|node|python)/.test(rule)),
+    "the allow-list holds read-only commands only"
+  );
+
+  assert.match(state.lastPrompt, /<output_schema>/);
+  assert.match(state.lastPrompt, /This is a read-only session/, "the model is told what it may run before a denial can end its turn");
+});
+
+/**
+ * agy applies `--json-schema` to the final answer only (observed on 1.5.18:
+ * the turn read the file first, then answered in the schema). So unlike a CLI
+ * that constrains every message, the investigation can run under the schema.
+ */
+test("the investigative review turn enforces the schema and still inspects the change", () => {
+  const { binDir, env } = setupFake("review-inspects-under-schema");
+  const cwd = prepareRepo();
+
+  const result = run("node", [SCRIPT, "adversarial-review", "--json"], { cwd, env });
+  assert.equal(result.status, 0, result.stderr + result.stdout);
+  const payload = JSON.parse(result.stdout);
+
+  assert.equal(payload.parseError, null);
+  assert.equal(payload.result.findings.length, 1);
+  const runs = agyRuns(binDir);
+  assert.equal(runs.length, 1, "a review agy could finish must not need a retry");
+  assert.ok(runs[0].includes("--json-schema"));
+  assert.match(fakeState(binDir).lastPrompt, /"needs-attention"/, "the schema also travels in the prompt");
+});
+
+/**
+ * One assistant message per step: a draft, more inspection, then the answer.
+ * Gluing every delta of the turn together is what produced back-to-back
+ * objects that no parser accepts.
+ */
+test("adversarial review recovers the final object from interim JSON drafts", () => {
+  const { env } = setupFake("review-drafts");
+  const cwd = prepareRepo();
+
+  const result = run("node", [SCRIPT, "adversarial-review", "--json"], { cwd, env });
+  assert.equal(result.status, 0, result.stderr + result.stdout);
+  const payload = JSON.parse(result.stdout);
+
+  assert.equal(payload.parseError, null, "drafted output must not surface as a parse failure");
+  assert.equal(payload.result.summary, "Found one material issue in the change set.");
+  assert.equal(payload.result.findings.length, 1);
+});
+
+test("adversarial review trusts agy's structured output over the text stream", () => {
+  const { env } = setupFake("review-structured");
+  const cwd = prepareRepo();
+
+  const result = run("node", [SCRIPT, "adversarial-review", "--json"], { cwd, env });
+  assert.equal(result.status, 0, result.stderr + result.stdout);
+  const payload = JSON.parse(result.stdout);
+
+  assert.equal(payload.parseError, null);
+  assert.equal(payload.result.verdict, "needs-attention");
+});
+
+test("adversarial review salvages findings from output that was cut off", () => {
+  const { binDir, env } = setupFake("review-truncated");
+  const cwd = prepareRepo();
+
+  const result = run("node", [SCRIPT, "adversarial-review", "--json"], { cwd, env });
+  assert.equal(result.status, 0, result.stderr + result.stdout);
+  const payload = JSON.parse(result.stdout);
+
+  assert.equal(payload.parseError, null);
+  assert.equal(payload.recovered, "truncated-json");
+  assert.equal(payload.result.verdict, "needs-attention");
+  assert.equal(agyRuns(binDir).length, 2, "a salvage is first sent back for a clean restatement");
+});
+
+/**
+ * Repairing a half-written answer can only close the containers it was given.
+ * When the cut lands before any finding, that produces a clean approval with an
+ * empty findings list — an all-clear the model never gave, and the worst
+ * possible thing for a review tool to report. It must never be the answer.
+ */
+test("adversarial review refuses a salvaged all-clear and restates the review instead", () => {
+  const { env } = setupFake("review-truncated-allclear");
+  const cwd = prepareRepo();
+
+  const result = run("node", [SCRIPT, "adversarial-review", "--json"], { cwd, env });
+  assert.equal(result.status, 0, result.stderr + result.stdout);
+  const payload = JSON.parse(result.stdout);
+
+  assert.notEqual(payload.result?.verdict, "approve", "a repaired empty approval must not be reported as the verdict");
+  assert.equal(payload.result.findings.length, 1, "the restated review should have replaced the salvage");
+  assert.equal(payload.parseError, null);
+});
+
+test("a salvaged approval whose only finding was cut off is restated, not shipped", () => {
+  const { binDir, env } = setupFake("review-truncated-approve-mid-finding");
+  const cwd = prepareRepo();
+
+  const result = run("node", [SCRIPT, "adversarial-review", "--json"], { cwd, env });
+  assert.equal(result.status, 0, result.stderr + result.stdout);
+  const payload = JSON.parse(result.stdout);
+
+  assert.equal(payload.parseError, null);
+  assert.equal(payload.result.verdict, "needs-attention", "the re-emitted review replaced the salvage");
+  assert.equal(payload.result.findings.length, 1);
+  assert.equal(agyRuns(binDir).length, 2, "the salvage must have been sent back");
+});
+
+/**
+ * `{"verdict":"needs-attention","summary":"PLACEHOLDER","findings":[]}` parses,
+ * validates against the schema, and renders as "No material findings" — a
+ * broken run presented as a clean bill of health. A review that asserts
+ * nothing has to be reported as failed.
+ */
+test("a placeholder summary is reported as a failed review, not as no findings", () => {
+  const { env, pluginData } = setupFake("review-placeholder");
+  const cwd = prepareRepo();
+
+  const result = run("node", [SCRIPT, "adversarial-review", "--json"], { cwd, env });
+  const payload = JSON.parse(result.stdout);
+
+  assert.notEqual(result.status, 0, "a review that asserted nothing must not exit clean");
+  assert.equal(payload.result, null, "the stub must not be handed back as the review");
+  assert.match(payload.parseError, /placeholder/i);
+
+  const rendered = run("node", [SCRIPT, "adversarial-review"], { cwd, env });
+  assert.doesNotMatch(rendered.stdout, /No material findings/, "a failed run must not read as a clean review");
+
+  // The user reads /antigravity:status, not the exit code. The job has to say failed.
+  const reviewJobs = storedJobs(pluginData).filter((job) => job.jobClass === "review");
+  assert.ok(reviewJobs.length > 0, "the review should have been tracked");
+  assert.ok(
+    reviewJobs.every((job) => job.status === "failed"),
+    `a review that asserted nothing must be recorded as failed, got ${reviewJobs.map((job) => job.status).join(", ")}`
   );
 });
 
-test("transfer reports an actionable upgrade error when native import is unsupported", () => {
-  const home = makeTempDir();
-  const repo = path.join(home, "repo");
-  const binDir = makeTempDir();
-  const projectDir = path.join(home, ".claude", "projects", "-repo");
-  const sourcePath = path.join(projectDir, "session.jsonl");
-  fs.mkdirSync(repo, { recursive: true });
+test("an unfinished narrated review is reported as a failure", () => {
+  const { env } = setupFake("review-narrated");
+  const cwd = prepareRepo();
+
+  const result = run("node", [SCRIPT, "adversarial-review", "--json"], { cwd, env });
+  const payload = JSON.parse(result.stdout);
+
+  assert.notEqual(result.status, 0);
+  assert.equal(payload.result, null);
+  assert.ok(payload.parseError, "the run must carry a reason it failed");
+});
+
+/** The conversation is still warm, so a stub is worth one restate turn first. */
+test("a placeholder review is restated rather than lost when agy can still answer", () => {
+  const { binDir, env } = setupFake("review-placeholder-restated");
+  const cwd = prepareRepo();
+
+  const result = run("node", [SCRIPT, "adversarial-review", "--json"], { cwd, env });
+  assert.equal(result.status, 0, result.stderr + result.stdout);
+  const payload = JSON.parse(result.stdout);
+
+  assert.equal(payload.parseError, null);
+  assert.notEqual(payload.result.summary, "PLACEHOLDER");
+  assert.ok(payload.result.findings.length > 0);
+
+  const state = fakeState(binDir);
+  const [first, restate] = state.argsHistory;
+  const conversation = restate[restate.indexOf("--conversation") + 1];
+  assert.ok(conversation, "the restate must continue the same conversation");
+  assert.ok(state.sessions[0] === conversation, "and it must be the conversation the stub came from");
+  assert.ok(!first.includes("--conversation"));
+  assert.match(state.promptHistory[1], /was not a finished review/);
+  assert.deepEqual(state.settingsHistory[1], state.settingsHistory[0], "the restate runs under the same read-only policy");
+});
+
+/**
+ * Node reports a null exit code when a child dies from a signal, which is
+ * exactly how /antigravity:cancel stops a run. Treating that as success would
+ * store the partial output as a completed review.
+ */
+test("an agy process killed by a signal is reported as a failure, not a completed run", async () => {
+  const { runAgyTurn } = await import(RUNTIME);
+  const { env } = setupFake("killed-mid-run");
+  const cwd = prepareRepo();
+
+  const result = await runAgyTurn(cwd, { prompt: "review this", env });
+
+  assert.equal(result.status, 1, "a signalled run must not report success");
+  assert.equal(result.exitCode, null, "signalled processes report a null exit code");
+  assert.ok(result.exitSignal, "the signal should be retained");
+  assert.match(result.error.message, /signal/i);
+});
+
+/**
+ * When the change was not in the prompt, an approval written from the file
+ * list alone has to be sent back to look — in the same conversation, with its
+ * read-only tools.
+ */
+test("a review answered without inspecting an uninlined change is sent back to look", () => {
+  const { binDir, env } = setupFake("review-blind-approve");
+  const cwd = prepareLightweightRepo();
+
+  const result = run("node", [SCRIPT, "adversarial-review", "--json"], { cwd, env });
+  assert.equal(result.status, 0, result.stderr + result.stdout);
+  const payload = JSON.parse(result.stdout);
+
+  assert.equal(payload.parseError, null);
+  assert.equal(payload.result.verdict, "needs-attention", "the blind approval must not be the answer");
+  assert.equal(payload.result.findings.length, 1);
+
+  const [, restate] = agyRuns(binDir);
+  assert.ok(restate.includes("--conversation"), "the restate must continue the same conversation");
+});
+
+test("a review that never inspects an uninlined change is a failure, not an approval", () => {
+  const { binDir, env } = setupFake("review-blind-always");
+  const cwd = prepareLightweightRepo();
+
+  const result = run("node", [SCRIPT, "adversarial-review", "--json"], { cwd, env });
+  const payload = JSON.parse(result.stdout);
+
+  assert.notEqual(result.status, 0, "an approval given blind must not exit clean");
+  assert.equal(payload.result, null);
+  assert.match(payload.parseError, /without inspecting/i);
+  assert.equal(agyRuns(binDir).length, 2, "one restate, then give up");
+});
+
+/** A tool call the fence refused looked at nothing, so it is not inspection. */
+test("a denied tool call does not count as inspecting the change", () => {
+  const { binDir, env } = setupFake("review-blind-denied");
+  const cwd = prepareLightweightRepo();
+
+  const result = run("node", [SCRIPT, "adversarial-review", "--json"], { cwd, env });
+  const payload = JSON.parse(result.stdout);
+
+  assert.notEqual(result.status, 0);
+  assert.equal(payload.result, null);
+  assert.match(payload.parseError, /without inspecting/i);
+  assert.match(fakeState(binDir).promptHistory[1], /find \. -name/, "the follow-up names the refused command");
+});
+
+/** The guard must not fire when the prompt already carried the whole change. */
+test("an approval given from an inline diff needs no tool call", () => {
+  const { binDir, env } = setupFake("review-blind-always");
+  const cwd = prepareRepo();
+
+  const result = run("node", [SCRIPT, "adversarial-review", "--json"], { cwd, env });
+  assert.equal(result.status, 0, result.stderr + result.stdout);
+  const payload = JSON.parse(result.stdout);
+
+  assert.equal(payload.parseError, null);
+  assert.equal(payload.result.verdict, "approve");
+  assert.equal(agyRuns(binDir).length, 1);
+});
+
+/**
+ * Observed on agy 1.5.18: a tool that needs approval in headless mode is
+ * soft-denied, and the turn ends right there with an empty response and a
+ * SUCCESS status. Taken at face value that is a finished review that said
+ * nothing. It is resumed with what was refused and what is allowed.
+ */
+test("a review cut short by a denied command is resumed with the allowed tools", () => {
+  const { binDir, env, pluginData } = setupFake("review-denied-then-ok");
+  const cwd = prepareRepo();
+
+  const result = run("node", [SCRIPT, "adversarial-review", "--json"], { cwd, env });
+  assert.equal(result.status, 0, result.stderr + result.stdout);
+  const payload = JSON.parse(result.stdout);
+
+  assert.equal(payload.parseError, null);
+  assert.equal(payload.result.findings.length, 1);
+  assert.equal(payload.denials.length, 1);
+  assert.equal(payload.denials[0].command, "rg parseInput src");
+
+  const state = fakeState(binDir);
+  assert.equal(state.argsHistory.length, 2);
+  assert.ok(state.argsHistory[1].includes("--conversation"));
+  assert.match(state.promptHistory[1], /`rg parseInput src`/, "the follow-up names what was refused");
+  assert.match(state.promptHistory[1], /`git diff`/, "and what is allowed instead");
+
+  const rendered = run("node", [SCRIPT, "adversarial-review"], { cwd, env });
+  assert.match(rendered.stdout, /Note: the read-only fence denied 1 action during this review: `rg parseInput src`/);
+  assert.ok(storedJobs(pluginData).some((job) => job.status === "completed"));
+});
+
+test("the native reviewer also resumes after a denied command", () => {
+  const { binDir, env } = setupFake("review-denied-then-ok");
+  const cwd = prepareRepo();
+
+  const result = run("node", [SCRIPT, "review", "--json"], { cwd, env });
+  assert.equal(result.status, 0, result.stderr + result.stdout);
+  const payload = JSON.parse(result.stdout);
+  assert.match(payload.antigravity.stdout, /Missing null check/);
+  assert.equal(agyRuns(binDir).length, 2);
+});
+
+test("a review that is denied on every turn fails instead of reading as clean", () => {
+  const { env } = setupFake("review-denied-always");
+  const cwd = prepareRepo();
+
+  const result = run("node", [SCRIPT, "adversarial-review", "--json"], { cwd, env });
+  const payload = JSON.parse(result.stdout);
+
+  assert.notEqual(result.status, 0);
+  assert.equal(payload.result, null);
+  assert.ok(payload.denials.length >= 2);
+});
+
+/**
+ * The fence is checked from the run's own `--log-file`, so every line in it is
+ * this run's. A review records what was actually applied.
+ */
+test("a review reports the fence it ran under and an unchanged tree", () => {
+  const { env } = setupFake("review-ok");
+  const cwd = prepareRepo();
+
+  const result = run("node", [SCRIPT, "adversarial-review", "--json"], { cwd, env });
+  assert.equal(result.status, 0, result.stderr + result.stdout);
+  const payload = JSON.parse(result.stdout);
+
+  assert.equal(payload.sandbox.requested, "read-only");
+  assert.equal(payload.sandbox.applied, true, "the log showed the sandbox, the permission, and the deny rule");
+  assert.equal(payload.sandbox.toolPermission, "request-review");
+  assert.deepEqual(payload.workingTreeChanges, []);
+});
+
+test("a review whose sandbox was unavailable says so above its findings", () => {
+  const { env, pluginData } = setupFake("review-sandbox-unavailable");
+  const cwd = prepareRepo();
+
+  const result = run("node", [SCRIPT, "adversarial-review", "--json"], { cwd, env });
+  assert.equal(result.status, 0, "the findings are still real; the warning is about what else may have happened");
+  const payload = JSON.parse(result.stdout);
+  assert.equal(payload.sandbox.applied, false);
+  assert.match(payload.sandbox.detail, /terminal sandbox was not available \(terminal sandbox unavailable on this host/);
+  assert.equal(payload.result.findings.length, 1);
+
+  const rendered = run("node", [SCRIPT, "adversarial-review"], { cwd, env });
+  assert.match(rendered.stdout, /Warning: Antigravity ran without its full `read-only` fence \(the terminal sandbox was not available/);
+  assert.match(rendered.stdout, /Verdict: needs-attention/, "the review itself is still shown");
+
+  assert.ok(
+    storedJobs(pluginData).every((job) => /^Warning: ran without the full read-only fence\./.test(job.summary)),
+    "the /antigravity:status line must carry the warning too"
+  );
+});
+
+/**
+ * An older or different CLI may ignore `--settings` and run under the user's
+ * own rules. The log shows which rules were in force; when the repository's
+ * write deny is not among them, nothing kept the file tools out of the tree.
+ */
+test("a review whose deny rule did not apply is reported as unfenced", () => {
+  const { env, pluginData } = setupFake("review-settings-ignored");
+  const cwd = prepareRepo();
+
+  const result = run("node", [SCRIPT, "adversarial-review", "--json"], { cwd, env });
+  assert.equal(result.status, 0, result.stderr + result.stdout);
+  const payload = JSON.parse(result.stdout);
+  assert.equal(payload.sandbox.applied, false);
+  assert.equal(payload.sandbox.workspaceWritable, true);
+  assert.match(payload.sandbox.detail, /the write deny rule did not apply to /);
+
+  assert.ok(storedJobs(pluginData).every((job) => /^Warning: ran without the full read-only fence\./.test(job.summary)));
+});
+
+/** Each turn is its own process; the one that ran the tools is the one that matters. */
+test("the fence outcome reported is the worst across a review's turns", () => {
+  const { binDir, env } = setupFake("review-sandbox-unavailable-first-turn");
+  const cwd = prepareRepo();
+
+  const result = run("node", [SCRIPT, "adversarial-review", "--json"], { cwd, env });
+  assert.equal(result.status, 0, result.stderr + result.stdout);
+  const payload = JSON.parse(result.stdout);
+
+  assert.equal(agyRuns(binDir).length, 2, "the stub must have been restated");
+  assert.equal(payload.result.findings.length, 1, "the restated review is the answer");
+  assert.equal(payload.sandbox.applied, false, "but the unfenced first turn is what the report must carry");
+});
+
+/** No record is not a clean bill: the reader says so instead of staying quiet. */
+test("a review whose fence was not recorded says it could not be confirmed", async () => {
+  const { renderReviewResult } = await import(RENDER);
+  const rendered = renderReviewResult(
+    { parsed: { verdict: "approve", summary: "Fine.", findings: [], next_steps: [] }, parseError: null },
+    { reviewLabel: "Adversarial Review", targetLabel: "working tree diff", sandbox: { requested: "read-only", applied: null } }
+  );
+  assert.match(rendered, /Note: whether the `read-only` fence was enforced for this run could not be confirmed from the CLI log/);
+  assert.match(rendered, /Verdict: approve/);
+});
+
+/** A fingerprint that could not be completed must read as unverified, not clean. */
+test("a review whose tree could not be verified says so", async () => {
+  const { renderReviewResult } = await import(RENDER);
+  const rendered = renderReviewResult(
+    { parsed: { verdict: "approve", summary: "Fine.", findings: [], next_steps: [] }, parseError: null },
+    { reviewLabel: "Adversarial Review", targetLabel: "working tree diff", workingTreeChanges: [], workingTreeUnverified: "git hash-object failed: boom" }
+  );
+  assert.match(rendered, /Warning: the working tree could not be verified after this review \(git hash-object failed: boom\)/);
+});
+
+/**
+ * These lines are copied from real agy 1.5.18 `--log-file` output (paths made
+ * generic). The parser is pinned to what the CLI writes, not to a guess.
+ */
+test("the run policy is read from agy's own log lines", async () => {
+  const { readRunPolicy, summarizeSandboxOutcome } = await import(RUNTIME);
+  const reviewLog = [
+    "I1127 18:04:26.469612       1 cli_setting_manager.go:98] CLI settings initialized: permissions=&{Allow:[command(git diff) command(git status) command(git log)] Deny:[write_file(/work/repo)] Ask:[]}, toolPermission=request-review",
+    "I1127 18:04:26.472287       1 session.go:87] Print mode: enabling terminal sandbox for this session",
+    "I1127 18:04:27.005060     249 admin_controls_manager.go:324] applyAdminControlsOverridesLocked: Enforcing NonWorkspaceAccess = false (admin policy: FILE_ACCESS_POLICY_ALWAYS_ASK)"
+  ].join("\n");
+  const policy = readRunPolicy(reviewLog);
+  assert.deepEqual(policy.allow, ["command(git diff)", "command(git status)", "command(git log)"]);
+  assert.deepEqual(policy.deny, ["write_file(/work/repo)"]);
+  assert.equal(policy.toolPermission, "request-review");
+  assert.equal(policy.sandboxEnabled, true);
+  assert.deepEqual(policy.adminOverrides, [{ setting: "NonWorkspaceAccess", value: "false", policy: "FILE_ACCESS_POLICY_ALWAYS_ASK", previous: null }]);
+
+  const outcome = summarizeSandboxOutcome(policy, { readOnlyRoots: ["/work/repo"] });
+  assert.equal(outcome.applied, true);
+  assert.equal(outcome.workspaceWritable, false);
+
+  const taskLog = [
+    "I1127 17:58:50.286555       1 cli_setting_manager.go:98] CLI settings initialized: permissions=&{Allow:[command(npm test) command(cat <<'EOF')] Deny:[] Ask:[]}, toolPermission=proceed-in-sandbox",
+    "I1127 17:58:50.289584       1 session.go:87] Print mode: enabling terminal sandbox for this session",
+    "I1127 17:58:50.667206     112 admin_controls_manager.go:280] applyAdminControlsOverridesLocked: Enforcing ToolPermission = request-review (admin policy: TERMINAL_COMMAND_AUTO_EXECUTION_POLICY_REQUIRE_REVIEW, current: proceed-in-sandbox)",
+    "I1127 18:00:03.428542     804 tool_confirmation_manager.go:222] Print mode: soft-denying tool confirmation \"Bash\" at step 7"
+  ].join("\n");
+  const taskPolicy = readRunPolicy(taskLog);
+  assert.deepEqual(taskPolicy.allow, ["command(npm test)", "command(cat <<'EOF')"], "rules with spaces and parentheses stay whole");
+  assert.deepEqual(taskPolicy.adminOverrides[0], {
+    setting: "ToolPermission",
+    value: "request-review",
+    policy: "TERMINAL_COMMAND_AUTO_EXECUTION_POLICY_REQUIRE_REVIEW",
+    previous: "proceed-in-sandbox"
+  });
+  assert.deepEqual(taskPolicy.softDenied, [{ tool: "Bash", step: 7 }]);
+  assert.equal(summarizeSandboxOutcome(taskPolicy, { write: true }).toolPermission, "request-review", "the admin override is the permission in force");
+
+  assert.equal(readRunPolicy(""), null);
+  assert.equal(summarizeSandboxOutcome(null, {}).applied, null, "no log is unconfirmed, not enforced");
+});
+
+/**
+ * Nothing about agy's schema check is taken on trust: an answer missing
+ * finding fields goes to the re-emit rather than being handed on with the gap
+ * normalized away.
+ */
+test("a finding missing schema fields is re-emitted", () => {
+  const { binDir, env } = setupFake("review-missing-fields");
+  const cwd = prepareRepo();
+
+  const result = run("node", [SCRIPT, "adversarial-review", "--json"], { cwd, env });
+  assert.equal(result.status, 0, result.stderr + result.stdout);
+  const payload = JSON.parse(result.stdout);
+  assert.equal(payload.parseError, null);
+  assert.equal(payload.result.findings[0].severity, "high");
+  assert.equal(payload.result.findings[0].confidence, 0.9);
+
+  const state = fakeState(binDir);
+  assert.match(state.promptHistory[1], /Re-emit the completed review/);
+  assert.ok(state.argsHistory[1].includes("--json-schema"));
+});
+
+/**
+ * The tripwire behind the fence: the tree is fingerprinted before and after a
+ * review, so a run that wrote into it is caught whatever the policy did.
+ */
+test("a review that modified the working tree is flagged", () => {
+  const { env, pluginData } = setupFake("review-writes-file");
+  const cwd = prepareRepo();
+
+  const result = run("node", [SCRIPT, "adversarial-review", "--json"], { cwd, env });
+  assert.equal(result.status, 0, result.stderr + result.stdout);
+  const payload = JSON.parse(result.stdout);
+  assert.deepEqual(payload.workingTreeChanges, ["leaked.txt"]);
+
+  const rendered = run("node", [SCRIPT, "adversarial-review"], { cwd, env });
+  assert.match(rendered.stdout, /Warning: the working tree changed while this review ran \(1 path: leaked\.txt\)/);
+
+  assert.ok(
+    storedJobs(pluginData).every((job) => /^Warning: the working tree changed during the review\./.test(job.summary)),
+    "the /antigravity:status line must carry the warning too"
+  );
+});
+
+test("a well-formed object that is not a review is re-emitted", () => {
+  const { binDir, env } = setupFake("review-wrong-shape");
+  const cwd = prepareRepo();
+
+  const result = run("node", [SCRIPT, "adversarial-review", "--json"], { cwd, env });
+  assert.equal(result.status, 0, result.stderr + result.stdout);
+  const payload = JSON.parse(result.stdout);
+
+  assert.equal(payload.parseError, null);
+  assert.equal(payload.result.findings.length, 1);
+  assert.match(fakeState(binDir).promptHistory[1], /Re-emit the completed review/);
+});
+
+test("adversarial review asks agy to re-emit when nothing parses", () => {
+  const { binDir, env } = setupFake("review-reemit");
+  const cwd = prepareRepo();
+
+  const result = run("node", [SCRIPT, "adversarial-review", "--json"], { cwd, env });
+  assert.equal(result.status, 0, result.stderr + result.stdout);
+  const payload = JSON.parse(result.stdout);
+
+  assert.equal(payload.parseError, null, "the resumed re-emit should have produced a usable object");
+  assert.equal(payload.result.findings.length, 1);
+
+  const [, retry] = agyRuns(binDir);
+  assert.ok(retry.includes("--conversation"), "the retry must resume the same conversation");
+  assert.ok(retry.includes("--json-schema"));
+});
+
+test("task run returns final message and conversation id", () => {
+  const { env } = setupFake("task-ok");
+  const cwd = prepareRepo();
+
+  const result = run("node", [SCRIPT, "task", "--write", "--json", "fix the failing test"], { cwd, env });
+  assert.equal(result.status, 0, result.stderr + result.stdout);
+  const payload = JSON.parse(result.stdout);
+  assert.match(payload.rawOutput, /Task completed|Fixed/i);
+  assert.ok(payload.threadId);
+  assert.equal(payload.touchedFiles.length, 1, "edits are collected from the file-editing tool steps");
+  assert.ok(payload.touchedFiles[0].endsWith(path.join("src", "main.ts")));
+});
+
+/**
+ * The agy equivalent of a workspace-write sandbox: edits in the workspace are
+ * approved, commands run inside the terminal sandbox without prompting. The
+ * user's own permission rules are kept (no `permissions` override), so a
+ * command they allowed still runs.
+ */
+test("a write-capable task runs accept-edits with sandboxed commands approved", () => {
+  const { binDir, env } = setupFake("task-ok");
+  const cwd = prepareRepo();
+
+  const result = run("node", [SCRIPT, "task", "--write", "--json", "fix the failing test"], { cwd, env });
+  assert.equal(result.status, 0, result.stderr + result.stdout);
+
+  const state = fakeState(binDir);
+  const args = state.lastArgs;
+  assert.equal(args[args.indexOf("--mode") + 1], "accept-edits");
+  assert.ok(args.includes("--sandbox"));
+  assert.ok(!args.includes("--dangerously-skip-permissions"), "never bypass the user's or administrator's approvals");
+  assert.equal(state.lastSettings.agentMode, "accept-edits");
+  assert.equal(state.lastSettings.toolPermission, "proceed-in-sandbox");
+  assert.equal(state.lastSettings.permissions, undefined, "the user's own allow rules stay in force");
+});
+
+test("a read-only task pins the read-only policy", () => {
+  const { binDir, env } = setupFake("task-ok");
+  const cwd = prepareRepo();
+
+  const result = run("node", [SCRIPT, "task", "--json", "inspect the repo"], { cwd, env });
+  assert.equal(result.status, 0, result.stderr + result.stdout);
+
+  const state = fakeState(binDir);
+  assert.ok(!state.lastArgs.includes("--mode"));
+  assert.equal(state.lastSettings.agentMode, "");
+  assert.equal(state.lastSettings.toolPermission, "request-review");
+  assert.ok(state.lastSettings.permissions.deny.includes(`write_file(${realpath(cwd)})`));
+  assert.match(state.lastPrompt, /^inspect the repo\n\nThis is a read-only session/);
+});
+
+/**
+ * On an account whose administrator requires review for every command, a
+ * write task's commands are denied however the run is configured, and agy ends
+ * the turn there. The task is resumed once, told the denial stands, and
+ * reports what it did and what it could not verify; the result then names what
+ * was denied, why, and the allow rule that would let it run.
+ */
+test("a write task cut short by a denied command finishes and explains what to allow", () => {
+  const { binDir, env, pluginData } = setupFake("task-denied-admin");
+  const cwd = prepareRepo();
+
+  const json = run("node", [SCRIPT, "task", "--write", "--json", "fix the failing test"], { cwd, env });
+  assert.equal(json.status, 0, json.stderr + json.stdout);
+  const payload = JSON.parse(json.stdout);
+  assert.match(payload.rawOutput, /could not run node --test/);
+  assert.equal(payload.denials[0].command, "node --test test/main.test.mjs");
+  assert.equal(payload.touchedFiles.length, 1, "the edit from the first turn is still reported");
+  assert.equal(payload.sandbox.toolPermission, "request-review");
+
+  const state = fakeState(binDir);
+  assert.ok(state.argsHistory[1].includes("--conversation"));
+  assert.match(state.promptHistory[1], /These actions were denied: `node --test test\/main\.test\.mjs`/);
+  assert.match(state.promptHistory[1], /do not retry them or rephrase them/);
+
+  const rendered = run("node", [SCRIPT, "task", "--write", "fix the failing test"], { cwd, env });
+  assert.match(rendered.stdout, /^Fixed the expiry comparison/);
+  assert.match(rendered.stdout, /Antigravity was denied 1 action it needed approval for: `node --test test\/main\.test\.mjs`/);
+  assert.match(rendered.stdout, /administrator policy \(TERMINAL_COMMAND_AUTO_EXECUTION_POLICY_REQUIRE_REVIEW\)/);
+  assert.match(rendered.stdout, /`command\(node --test\)` under `permissions\.allow`/);
+  assert.ok(storedJobs(pluginData).every((job) => job.status === "completed"));
+});
+
+test("a write task denied again after resuming fails and says what to allow", () => {
+  const { env, pluginData } = setupFake("task-denied-always");
+  const cwd = prepareRepo();
+
+  const rendered = run("node", [SCRIPT, "task", "--write", "fix the failing test"], { cwd, env });
+  assert.notEqual(rendered.status, 0, "a turn that ended on a denial did not finish");
+  assert.match(rendered.stdout, /Antigravity stopped after it was denied permission for `npx node --test test\/main\.test\.mjs`/);
+  assert.match(rendered.stdout, /denied 2 actions it needed approval for/);
+  assert.ok(storedJobs(pluginData).every((job) => job.status === "failed"));
+});
+
+test("a quota error fails the task with agy's own message", () => {
+  const { env } = setupFake("quota");
+  const cwd = prepareRepo();
+
+  const result = run("node", [SCRIPT, "task", "--json", "inspect the repo"], { cwd, env });
+  assert.notEqual(result.status, 0);
+  const payload = JSON.parse(result.stdout);
+  assert.match(payload.error, /Quota pool exhausted/);
+});
+
+test("model ids and effort pass through to agy unchanged", () => {
+  const { binDir, env } = setupFake("task-ok");
+  const cwd = prepareRepo();
+
+  const result = run("node", [SCRIPT, "task", "--model", "gemini-fake-high", "--effort", "xhigh", "--json", "inspect"], { cwd, env });
+  assert.equal(result.status, 0, result.stderr + result.stdout);
+  const args = fakeState(binDir).lastArgs;
+  assert.equal(args[args.indexOf("--model") + 1], "gemini-fake-high");
+  assert.equal(args[args.indexOf("--effort") + 1], "xhigh");
+
+  const rejected = run("node", [SCRIPT, "task", "--effort", "minimal", "--json", "inspect"], { cwd, env });
+  assert.notEqual(rejected.status, 0, "agy has no `minimal` effort");
+  assert.match(rejected.stderr, /low, medium, high, xhigh, max/);
+});
+
+function writeTranscript(dir, turns) {
+  const transcript = path.join(dir, "session-1.jsonl");
+  fs.writeFileSync(transcript, turns.join("\n"));
+  return transcript;
+}
+
+/**
+ * Only the tail of a transcript is seeded into the transferred conversation,
+ * and real Claude transcripts reach tens of megabytes — so the reader must not
+ * pull the whole file in to discard nearly all of it.
+ */
+test("transfer seeds the tail of a large transcript and drops the head", () => {
+  const { binDir, env } = setupFake("review-ok");
+  const cwd = prepareRepo();
+
+  const home = makeTempDir("home-");
+  const projectDir = path.join(home, ".claude", "projects", "test-proj");
   fs.mkdirSync(projectDir, { recursive: true });
-  installFakeCodex(binDir, "external-import-unsupported");
-  initGitRepo(repo);
-  fs.writeFileSync(
-    sourcePath,
-    `${JSON.stringify({ type: "user", cwd: repo, message: { role: "user", content: "Continue this work." } })}\n`,
-    "utf8"
-  );
 
-  const result = run("node", [SCRIPT, "transfer", "--source", sourcePath, "--json"], {
-    cwd: repo,
-    env: {
-      ...buildEnv(binDir),
-      HOME: home,
-      CODEX_HOME: path.join(home, ".codex")
-    }
-  });
-
-  assert.notEqual(result.status, 0);
-  assert.match(result.stderr, /does not support Claude session transfer/);
-  assert.match(result.stderr, /@openai\/codex@latest/);
-});
-
-test("transfer fails visibly when native import completes without a ledger record", () => {
-  const home = makeTempDir();
-  const repo = path.join(home, "repo");
-  const binDir = makeTempDir();
-  const projectDir = path.join(home, ".claude", "projects", "-repo");
-  const sourcePath = path.join(projectDir, "session.jsonl");
-  fs.mkdirSync(repo, { recursive: true });
-  fs.mkdirSync(projectDir, { recursive: true });
-  installFakeCodex(binDir, "external-import-fails");
-  initGitRepo(repo);
-  fs.writeFileSync(
-    sourcePath,
-    `${JSON.stringify({ type: "user", cwd: repo, message: { role: "user", content: "Do not lose this request." } })}\n`,
-    "utf8"
-  );
-
-  const result = run("node", [SCRIPT, "transfer", "--source", sourcePath], {
-    cwd: repo,
-    env: {
-      ...buildEnv(binDir),
-      HOME: home,
-      CODEX_HOME: path.join(home, ".codex")
-    }
-  });
-
-  assert.notEqual(result.status, 0);
-  assert.match(result.stderr, /did not record an imported thread/);
-});
-
-test("transfer rejects sources outside the Claude projects directory", () => {
-  const home = makeTempDir();
-  const repo = path.join(home, "repo");
-  const binDir = makeTempDir();
-  const sourcePath = path.join(home, "session.jsonl");
-  fs.mkdirSync(repo, { recursive: true });
-  fs.mkdirSync(path.join(home, ".claude", "projects"), { recursive: true });
-  installFakeCodex(binDir);
-  initGitRepo(repo);
-  fs.writeFileSync(
-    sourcePath,
-    `${JSON.stringify({ type: "user", cwd: repo, message: { role: "user", content: "Outside source." } })}\n`,
-    "utf8"
-  );
-
-  const result = run("node", [SCRIPT, "transfer", "--source", sourcePath], {
-    cwd: repo,
-    env: { ...buildEnv(binDir), HOME: home }
-  });
-
-  assert.notEqual(result.status, 0);
-  assert.match(result.stderr, /only from .*\.claude.*projects/);
-});
-
-test("task reports the actual Codex auth error when the run is rejected", () => {
-  const repo = makeTempDir();
-  const binDir = makeTempDir();
-  installFakeCodex(binDir, "auth-run-fails");
-  initGitRepo(repo);
-  fs.writeFileSync(path.join(repo, "README.md"), "hello\n");
-  run("git", ["add", "README.md"], { cwd: repo });
-  run("git", ["commit", "-m", "init"], { cwd: repo });
-
-  const result = run("node", [SCRIPT, "task", "check failed auth"], {
-    cwd: repo,
-    env: buildEnv(binDir)
-  });
-
-  assert.notEqual(result.status, 0);
-  assert.match(result.stderr, /authentication expired; run codex login/);
-});
-
-test("review accepts the quoted raw argument style for built-in base-branch review", () => {
-  const repo = makeTempDir();
-  const binDir = makeTempDir();
-  installFakeCodex(binDir);
-  initGitRepo(repo);
-  fs.mkdirSync(path.join(repo, "src"));
-  fs.writeFileSync(path.join(repo, "src", "app.js"), "export const value = 1;\n");
-  run("git", ["add", "src/app.js"], { cwd: repo });
-  run("git", ["commit", "-m", "init"], { cwd: repo });
-  fs.writeFileSync(path.join(repo, "src", "app.js"), "export const value = 2;\n");
-
-  const result = run("node", [SCRIPT, "review", "--base main"], {
-    cwd: repo,
-    env: buildEnv(binDir)
-  });
-
-  assert.equal(result.status, 0);
-  assert.match(result.stdout, /Reviewed changes against main/);
-  assert.match(result.stdout, /No material issues found/);
-});
-
-test("adversarial review renders structured findings over app-server turn/start", () => {
-  const repo = makeTempDir();
-  const binDir = makeTempDir();
-  installFakeCodex(binDir);
-  initGitRepo(repo);
-  fs.mkdirSync(path.join(repo, "src"));
-  fs.writeFileSync(path.join(repo, "src", "app.js"), "export const value = items[0];\n");
-  run("git", ["add", "src/app.js"], { cwd: repo });
-  run("git", ["commit", "-m", "init"], { cwd: repo });
-  fs.writeFileSync(path.join(repo, "src", "app.js"), "export const value = items[0].id;\n");
-
-  const result = run("node", [SCRIPT, "adversarial-review"], {
-    cwd: repo,
-    env: buildEnv(binDir)
-  });
-
-  assert.equal(result.status, 0);
-  assert.match(result.stdout, /Missing empty-state guard/);
-});
-
-test("adversarial review accepts the same base-branch targeting as review", () => {
-  const repo = makeTempDir();
-  const binDir = makeTempDir();
-  installFakeCodex(binDir);
-  initGitRepo(repo);
-  fs.mkdirSync(path.join(repo, "src"));
-  fs.writeFileSync(path.join(repo, "src", "app.js"), "export const value = items[0];\n");
-  run("git", ["add", "src/app.js"], { cwd: repo });
-  run("git", ["commit", "-m", "init"], { cwd: repo });
-  fs.writeFileSync(path.join(repo, "src", "app.js"), "export const value = items[0].id;\n");
-
-  const result = run("node", [SCRIPT, "adversarial-review", "--base", "main"], {
-    cwd: repo,
-    env: buildEnv(binDir)
-  });
-
-  assert.equal(result.status, 0, result.stderr);
-  assert.match(result.stdout, /Branch review against main|against main/i);
-  assert.match(result.stdout, /Missing empty-state guard/);
-});
-
-test("adversarial review asks Codex to inspect larger diffs itself", () => {
-  const repo = makeTempDir();
-  const binDir = makeTempDir();
-  installFakeCodex(binDir);
-  initGitRepo(repo);
-  fs.mkdirSync(path.join(repo, "src"));
-  for (const name of ["a.js", "b.js", "c.js"]) {
-    fs.writeFileSync(path.join(repo, "src", name), `export const value = "${name}-v1";\n`);
+  const turns = [JSON.stringify({ type: "user", message: { role: "user", content: "OLDEST_TURN_MARKER" } })];
+  for (let i = 0; i < 400; i += 1) {
+    turns.push(JSON.stringify({ type: "assistant", message: { role: "assistant", content: `filler ${i} ${"z".repeat(500)}` } }));
   }
-  run("git", ["add", "src/a.js", "src/b.js", "src/c.js"], { cwd: repo });
-  run("git", ["commit", "-m", "init"], { cwd: repo });
-  fs.writeFileSync(path.join(repo, "src", "a.js"), 'export const value = "PROMPT_SELF_COLLECT_A";\n');
-  fs.writeFileSync(path.join(repo, "src", "b.js"), 'export const value = "PROMPT_SELF_COLLECT_B";\n');
-  fs.writeFileSync(path.join(repo, "src", "c.js"), 'export const value = "PROMPT_SELF_COLLECT_C";\n');
+  turns.push(JSON.stringify({ type: "user", message: { role: "user", content: "NEWEST_TURN_MARKER" } }));
+  const transcript = writeTranscript(projectDir, turns);
 
-  const result = run("node", [SCRIPT, "adversarial-review"], {
-    cwd: repo,
-    env: buildEnv(binDir)
-  });
+  const result = run("node", [SCRIPT, "transfer", "--source", transcript, "--json"], { cwd, env: { ...env, HOME: home } });
+  assert.equal(result.status, 0, result.stderr + result.stdout);
 
-  assert.equal(result.status, 0, result.stderr);
-  const state = JSON.parse(fs.readFileSync(path.join(binDir, "fake-codex-state.json"), "utf8"));
-  assert.match(state.lastTurnStart.prompt, /lightweight summary/i);
-  assert.match(state.lastTurnStart.prompt, /read-only git commands/i);
-  assert.doesNotMatch(state.lastTurnStart.prompt, /PROMPT_SELF_COLLECT_[ABC]/);
+  const prompt = fakeState(binDir).lastPrompt;
+  assert.ok(prompt.includes("NEWEST_TURN_MARKER"), "most recent turn must be seeded");
+  assert.ok(!prompt.includes("OLDEST_TURN_MARKER"), "oldest turn should have been truncated away");
+  assert.match(prompt, /\(truncated\)/);
+  assert.ok(prompt.length > 100_000, "the seed travels on stdin, so it arrives whole rather than cut to an argv limit");
 });
 
-test("review includes reasoning output when the app server returns it", () => {
-  const repo = makeTempDir();
-  const binDir = makeTempDir();
-  installFakeCodex(binDir, "with-reasoning");
-  initGitRepo(repo);
-  fs.writeFileSync(path.join(repo, "README.md"), "hello\n");
-  run("git", ["add", "README.md"], { cwd: repo });
-  run("git", ["commit", "-m", "init"], { cwd: repo });
-  fs.writeFileSync(path.join(repo, "README.md"), "hello again\n");
+test("transfer seeds a small transcript in full", () => {
+  const { binDir, env } = setupFake("review-ok");
+  const cwd = prepareRepo();
 
-  const result = run("node", [SCRIPT, "review"], {
-    cwd: repo,
-    env: buildEnv(binDir)
-  });
+  const home = makeTempDir("home-");
+  const projectDir = path.join(home, ".claude", "projects", "test-proj");
+  fs.mkdirSync(projectDir, { recursive: true });
+  const transcript = writeTranscript(projectDir, [
+    JSON.stringify({ type: "user", message: { role: "user", content: "OLDEST_TURN_MARKER" } }),
+    JSON.stringify({ type: "assistant", message: { role: "assistant", content: "NEWEST_TURN_MARKER" } })
+  ]);
 
-  assert.equal(result.status, 0, result.stderr);
-  assert.match(result.stdout, /Reasoning:/);
-  assert.match(result.stdout, /Reviewed the changed files and checked the likely regression paths first|Reviewed the changed files and checked the likely regression paths/i);
+  const result = run("node", [SCRIPT, "transfer", "--source", transcript, "--json"], { cwd, env: { ...env, HOME: home } });
+  assert.equal(result.status, 0, result.stderr + result.stdout);
+
+  const prompt = fakeState(binDir).lastPrompt;
+  assert.ok(prompt.includes("OLDEST_TURN_MARKER"), "short transcript must be seeded whole");
+  assert.ok(prompt.includes("NEWEST_TURN_MARKER"));
+  assert.ok(!prompt.includes("(truncated)"));
 });
 
-test("review logs reasoning summaries and review output to the job log", () => {
-  const repo = makeTempDir();
-  const binDir = makeTempDir();
-  installFakeCodex(binDir, "with-reasoning");
-  initGitRepo(repo);
-  fs.writeFileSync(path.join(repo, "README.md"), "hello\n");
-  run("git", ["add", "README.md"], { cwd: repo });
-  run("git", ["commit", "-m", "init"], { cwd: repo });
-  fs.writeFileSync(path.join(repo, "README.md"), "hello again\n");
+test("transfer returns an agy resume command for the seeded conversation", () => {
+  const { env } = setupFake("review-ok");
+  const cwd = prepareRepo();
 
-  const result = run("node", [SCRIPT, "review"], {
-    cwd: repo,
-    env: buildEnv(binDir)
-  });
+  const home = makeTempDir("home-");
+  const projectDir = path.join(home, ".claude", "projects", "test-proj");
+  fs.mkdirSync(projectDir, { recursive: true });
+  const transcript = writeTranscript(projectDir, [
+    JSON.stringify({ type: "user", message: { role: "user", content: "Please fix the flaky test." } }),
+    JSON.stringify({ type: "assistant", message: { role: "assistant", content: "I will investigate." } })
+  ]);
 
-  assert.equal(result.status, 0, result.stderr);
-  const stateDir = resolveStateDir(repo);
-  const state = JSON.parse(fs.readFileSync(path.join(stateDir, "state.json"), "utf8"));
-  const log = fs.readFileSync(state.jobs[0].logFile, "utf8");
-  assert.match(log, /Reasoning summary/);
-  assert.match(log, /Reviewed the changed files and checked the likely regression paths/);
-  assert.match(log, /Review output/);
-  assert.match(log, /Reviewed uncommitted changes\./);
-});
-
-test("task --resume-last resumes the latest persisted task thread", () => {
-  const repo = makeTempDir();
-  const binDir = makeTempDir();
-  installFakeCodex(binDir);
-  initGitRepo(repo);
-  fs.writeFileSync(path.join(repo, "README.md"), "hello\n");
-  run("git", ["add", "README.md"], { cwd: repo });
-  run("git", ["commit", "-m", "init"], { cwd: repo });
-
-  const firstRun = run("node", [SCRIPT, "task", "initial task"], {
-    cwd: repo,
-    env: buildEnv(binDir)
-  });
-  assert.equal(firstRun.status, 0, firstRun.stderr);
-
-  const result = run("node", [SCRIPT, "task", "--resume-last", "follow up"], {
-    cwd: repo,
-    env: buildEnv(binDir)
-  });
-
-  assert.equal(result.status, 0, result.stderr);
-  assert.equal(result.stdout, "Resumed the prior run.\nFollow-up prompt accepted.\n");
-});
-
-test("task-resume-candidate returns the latest rescue thread from the current session", () => {
-  const workspace = makeTempDir();
-  const stateDir = resolveStateDir(workspace);
-  const jobsDir = path.join(stateDir, "jobs");
-  fs.mkdirSync(jobsDir, { recursive: true });
-
-  fs.writeFileSync(
-    path.join(stateDir, "state.json"),
-    `${JSON.stringify(
-      {
-        version: 1,
-        config: { stopReviewGate: false },
-        jobs: [
-          {
-            id: "task-current",
-            status: "completed",
-            title: "Codex Task",
-            jobClass: "task",
-            sessionId: "sess-current",
-            threadId: "thr_current",
-            summary: "Investigate the flaky test",
-            updatedAt: "2026-03-24T20:00:00.000Z"
-          },
-          {
-            id: "task-other-session",
-            status: "completed",
-            title: "Codex Task",
-            jobClass: "task",
-            sessionId: "sess-other",
-            threadId: "thr_other",
-            summary: "Old rescue run",
-            updatedAt: "2026-03-24T20:05:00.000Z"
-          },
-          {
-            id: "review-current",
-            status: "completed",
-            title: "Codex Review",
-            jobClass: "review",
-            sessionId: "sess-current",
-            threadId: "thr_review",
-            summary: "Review main...HEAD",
-            updatedAt: "2026-03-24T20:10:00.000Z"
-          }
-        ]
-      },
-      null,
-      2
-    )}\n`,
-    "utf8"
-  );
-
-  const result = run("node", [SCRIPT, "task-resume-candidate", "--json"], {
-    cwd: workspace,
-    env: {
-      ...process.env,
-      CODEX_COMPANION_SESSION_ID: "sess-current"
-    }
-  });
-
-  assert.equal(result.status, 0, result.stderr);
+  const result = run("node", [SCRIPT, "transfer", "--source", transcript, "--json"], { cwd, env: { ...env, HOME: home } });
+  assert.equal(result.status, 0, result.stderr + result.stdout);
   const payload = JSON.parse(result.stdout);
-  assert.equal(payload.available, true);
-  assert.equal(payload.sessionId, "sess-current");
-  assert.equal(payload.candidate.id, "task-current");
-  assert.equal(payload.candidate.threadId, "thr_current");
+  assert.ok(payload.threadId);
+  assert.equal(payload.resumeCommand, `agy --conversation ${payload.threadId}`);
 });
 
-test("task --resume-last does not resume a task from another Claude session", () => {
-  const repo = makeTempDir();
-  const binDir = makeTempDir();
-  const statePath = path.join(binDir, "fake-codex-state.json");
-  installFakeCodex(binDir);
-  initGitRepo(repo);
-  fs.writeFileSync(path.join(repo, "README.md"), "hello\n");
-  run("git", ["add", "README.md"], { cwd: repo });
-  run("git", ["commit", "-m", "init"], { cwd: repo });
+test("status and result track finished jobs", () => {
+  const { env } = setupFake("task-ok");
+  env.ANTIGRAVITY_COMPANION_SESSION_ID = "claude-session-1";
+  const cwd = prepareRepo();
 
-  const otherEnv = {
-    ...buildEnv(binDir),
-    CODEX_COMPANION_SESSION_ID: "sess-other"
-  };
-  const currentEnv = {
-    ...buildEnv(binDir),
-    CODEX_COMPANION_SESSION_ID: "sess-current"
-  };
+  const task = run("node", [SCRIPT, "task", "--json", "inspect the repo"], { cwd, env });
+  assert.equal(task.status, 0, task.stderr + task.stdout);
 
-  const firstRun = run("node", [SCRIPT, "task", "initial task"], {
-    cwd: repo,
-    env: otherEnv
-  });
-  assert.equal(firstRun.status, 0, firstRun.stderr);
-
-  const candidate = run("node", [SCRIPT, "task-resume-candidate", "--json"], {
-    cwd: repo,
-    env: currentEnv
-  });
-  assert.equal(candidate.status, 0, candidate.stderr);
-  assert.equal(JSON.parse(candidate.stdout).available, false);
-
-  const resume = run("node", [SCRIPT, "task", "--resume-last", "follow up"], {
-    cwd: repo,
-    env: currentEnv
-  });
-  assert.equal(resume.status, 1);
-  assert.match(resume.stderr, /No previous Codex task thread was found for this repository\./);
-
-  const fakeState = JSON.parse(fs.readFileSync(statePath, "utf8"));
-  assert.equal(fakeState.lastTurnStart.threadId, "thr_1");
-  assert.equal(fakeState.lastTurnStart.prompt, "initial task");
-});
-
-test("task --resume-last ignores running tasks from other Claude sessions", () => {
-  const repo = makeTempDir();
-  const binDir = makeTempDir();
-  installFakeCodex(binDir);
-  initGitRepo(repo);
-  fs.writeFileSync(path.join(repo, "README.md"), "hello\n");
-  run("git", ["add", "README.md"], { cwd: repo });
-  run("git", ["commit", "-m", "init"], { cwd: repo });
-
-  const stateDir = resolveStateDir(repo);
-  fs.mkdirSync(path.join(stateDir, "jobs"), { recursive: true });
-  fs.writeFileSync(
-    path.join(stateDir, "state.json"),
-    `${JSON.stringify(
-      {
-        version: 1,
-        config: { stopReviewGate: false },
-        jobs: [
-          {
-            id: "task-other-running",
-            status: "running",
-            title: "Codex Task",
-            jobClass: "task",
-            sessionId: "sess-other",
-            threadId: "thr_other",
-            summary: "Other session active task",
-            updatedAt: "2026-03-24T20:05:00.000Z"
-          }
-        ]
-      },
-      null,
-      2
-    )}\n`,
-    "utf8"
-  );
-
-  const env = {
-    ...buildEnv(binDir),
-    CODEX_COMPANION_SESSION_ID: "sess-current"
-  };
-  const status = run("node", [SCRIPT, "status", "--json"], {
-    cwd: repo,
-    env
-  });
+  const status = run("node", [SCRIPT, "status", "--json"], { cwd, env });
   assert.equal(status.status, 0, status.stderr);
-  assert.deepEqual(JSON.parse(status.stdout).running, []);
+  const statusPayload = JSON.parse(status.stdout);
+  assert.ok(statusPayload.latestFinished || statusPayload.recent?.length >= 0);
 
-  const resume = run("node", [SCRIPT, "task", "--resume-last", "follow up"], {
-    cwd: repo,
-    env
-  });
-  assert.equal(resume.status, 1);
-  assert.match(resume.stderr, /No previous Codex task thread was found for this repository\./);
+  const result = run("node", [SCRIPT, "result"], { cwd, env });
+  assert.equal(result.status, 0, result.stderr + result.stdout);
+  assert.match(result.stdout, /Resume in Antigravity: agy --conversation /);
 });
 
-test("session start hook exports the Claude session id, transcript path, and plugin data dir", () => {
-  const repo = makeTempDir();
-  const envFile = path.join(makeTempDir(), "claude-env.sh");
-  fs.writeFileSync(envFile, "", "utf8");
-  const pluginDataDir = makeTempDir();
-  const transcriptPath = path.join(repo, "session.jsonl");
-
+test("session lifecycle hook exports session id", () => {
+  const envFile = path.join(makeTempDir(), "env.sh");
+  fs.writeFileSync(envFile, "");
   const result = run("node", [SESSION_HOOK, "SessionStart"], {
-    cwd: repo,
-    env: {
-      ...process.env,
-      CLAUDE_ENV_FILE: envFile,
-      CLAUDE_PLUGIN_DATA: pluginDataDir
-    },
-    input: JSON.stringify({
-      hook_event_name: "SessionStart",
-      session_id: "sess-current",
-      transcript_path: transcriptPath,
-      cwd: repo
-    })
+    cwd: ROOT,
+    env: { ...process.env, CLAUDE_ENV_FILE: envFile },
+    input: JSON.stringify({ hook_event_name: "SessionStart", session_id: "sess-123", transcript_path: "/tmp/fake.jsonl" })
   });
-
   assert.equal(result.status, 0, result.stderr);
-  assert.equal(
-    fs.readFileSync(envFile, "utf8"),
-    `export CODEX_COMPANION_SESSION_ID='sess-current'\nexport CODEX_COMPANION_TRANSCRIPT_PATH='${transcriptPath}'\nexport CLAUDE_PLUGIN_DATA='${pluginDataDir}'\n`
-  );
+  const content = fs.readFileSync(envFile, "utf8");
+  assert.match(content, /ANTIGRAVITY_COMPANION_SESSION_ID/);
+  assert.match(content, /sess-123/);
 });
 
-test("write task output focuses on the Codex result without generic follow-up hints", () => {
-  const repo = makeTempDir();
-  const binDir = makeTempDir();
-  installFakeCodex(binDir);
-  initGitRepo(repo);
-  fs.writeFileSync(path.join(repo, "README.md"), "hello\n");
-  run("git", ["add", "README.md"], { cwd: repo });
-  run("git", ["commit", "-m", "init"], { cwd: repo });
+test("stop review gate allows when disabled", () => {
+  const { env } = setupFake();
+  const cwd = prepareRepo();
 
-  const result = run("node", [SCRIPT, "task", "--write", "fix the failing test"], {
-    cwd: repo,
-    env: buildEnv(binDir)
-  });
-
+  const result = run("node", [STOP_HOOK], { cwd, env, input: JSON.stringify({ cwd, last_assistant_message: "I fixed the bug." }) });
   assert.equal(result.status, 0, result.stderr);
-  assert.equal(result.stdout, "Handled the requested task.\nTask prompt accepted.\n");
+  assert.equal(result.stdout.trim(), "");
 });
 
-test("task --resume acts like --resume-last without leaking the flag into the prompt", () => {
-  const repo = makeTempDir();
-  const binDir = makeTempDir();
-  const statePath = path.join(binDir, "fake-codex-state.json");
-  installFakeCodex(binDir);
-  initGitRepo(repo);
-  fs.writeFileSync(path.join(repo, "README.md"), "hello\n");
-  run("git", ["add", "README.md"], { cwd: repo });
-  run("git", ["commit", "-m", "init"], { cwd: repo });
+test("stop review gate blocks on BLOCK response when enabled", () => {
+  const { env } = setupFake("stop-block");
+  const cwd = prepareRepo();
 
-  const firstRun = run("node", [SCRIPT, "task", "initial task"], {
-    cwd: repo,
-    env: buildEnv(binDir)
-  });
-  assert.equal(firstRun.status, 0, firstRun.stderr);
+  run("node", [SCRIPT, "setup", "--enable-review-gate", "--json"], { cwd, env });
 
-  const result = run("node", [SCRIPT, "task", "--resume", "follow up"], {
-    cwd: repo,
-    env: buildEnv(binDir)
-  });
-
-  assert.equal(result.status, 0, result.stderr);
-  const fakeState = JSON.parse(fs.readFileSync(statePath, "utf8"));
-  assert.equal(fakeState.lastTurnStart.threadId, "thr_1");
-  assert.equal(fakeState.lastTurnStart.prompt, "follow up");
-});
-
-test("task --fresh is treated as routing control and does not leak into the prompt", () => {
-  const repo = makeTempDir();
-  const binDir = makeTempDir();
-  const statePath = path.join(binDir, "fake-codex-state.json");
-  installFakeCodex(binDir);
-  initGitRepo(repo);
-  fs.writeFileSync(path.join(repo, "README.md"), "hello\n");
-  run("git", ["add", "README.md"], { cwd: repo });
-  run("git", ["commit", "-m", "init"], { cwd: repo });
-
-  const result = run("node", [SCRIPT, "task", "--fresh", "diagnose the flaky test"], {
-    cwd: repo,
-    env: buildEnv(binDir)
-  });
-
-  assert.equal(result.status, 0, result.stderr);
-  const fakeState = JSON.parse(fs.readFileSync(statePath, "utf8"));
-  assert.equal(fakeState.lastTurnStart.prompt, "diagnose the flaky test");
-});
-
-test("task forwards model selection and reasoning effort to app-server turn/start", () => {
-  const repo = makeTempDir();
-  const binDir = makeTempDir();
-  const statePath = path.join(binDir, "fake-codex-state.json");
-  installFakeCodex(binDir);
-  initGitRepo(repo);
-  fs.writeFileSync(path.join(repo, "README.md"), "hello\n");
-  run("git", ["add", "README.md"], { cwd: repo });
-  run("git", ["commit", "-m", "init"], { cwd: repo });
-
-  const result = run("node", [SCRIPT, "task", "--model", "spark", "--effort", "low", "diagnose the failing test"], {
-    cwd: repo,
-    env: buildEnv(binDir)
-  });
-
-  assert.equal(result.status, 0, result.stderr);
-  const fakeState = JSON.parse(fs.readFileSync(statePath, "utf8"));
-  assert.equal(fakeState.lastTurnStart.model, "gpt-5.3-codex-spark");
-  assert.equal(fakeState.lastTurnStart.effort, "low");
-});
-
-test("task logs reasoning summaries and assistant messages to the job log", () => {
-  const repo = makeTempDir();
-  const binDir = makeTempDir();
-  installFakeCodex(binDir, "with-reasoning");
-  initGitRepo(repo);
-  fs.writeFileSync(path.join(repo, "README.md"), "hello\n");
-  run("git", ["add", "README.md"], { cwd: repo });
-  run("git", ["commit", "-m", "init"], { cwd: repo });
-
-  const result = run("node", [SCRIPT, "task", "investigate the failing test"], {
-    cwd: repo,
-    env: buildEnv(binDir)
-  });
-
-  assert.equal(result.status, 0, result.stderr);
-  const stateDir = resolveStateDir(repo);
-  const state = JSON.parse(fs.readFileSync(path.join(stateDir, "state.json"), "utf8"));
-  const log = fs.readFileSync(state.jobs[0].logFile, "utf8");
-  assert.match(log, /Reasoning summary/);
-  assert.match(log, /Inspected the prompt, gathered evidence, and checked the highest-risk paths first/);
-  assert.match(log, /Assistant message/);
-  assert.match(log, /Handled the requested task/);
-});
-
-test("task logs subagent reasoning and messages with a subagent prefix", () => {
-  const repo = makeTempDir();
-  const binDir = makeTempDir();
-  installFakeCodex(binDir, "with-subagent");
-  initGitRepo(repo);
-  fs.writeFileSync(path.join(repo, "README.md"), "hello\n");
-  run("git", ["add", "README.md"], { cwd: repo });
-  run("git", ["commit", "-m", "init"], { cwd: repo });
-
-  const result = run("node", [SCRIPT, "task", "challenge the current design"], {
-    cwd: repo,
-    env: buildEnv(binDir)
-  });
-
-  assert.equal(result.status, 0, result.stderr);
-  const stateDir = resolveStateDir(repo);
-  const state = JSON.parse(fs.readFileSync(path.join(stateDir, "state.json"), "utf8"));
-  const log = fs.readFileSync(state.jobs[0].logFile, "utf8");
-  assert.match(log, /Starting subagent design-challenger via collaboration tool: wait\./);
-  assert.match(log, /Subagent design-challenger reasoning:/);
-  assert.match(log, /Questioned the retry strategy and the cache invalidation boundaries\./);
-  assert.match(log, /Subagent design-challenger:/);
-  assert.match(
-    log,
-    /The design assumes retries are harmless, but they can duplicate side effects without stronger idempotency guarantees\./
-  );
-});
-
-test("task waits for the main thread to complete before returning the final result", () => {
-  const repo = makeTempDir();
-  const binDir = makeTempDir();
-  installFakeCodex(binDir, "with-subagent");
-  initGitRepo(repo);
-  fs.writeFileSync(path.join(repo, "README.md"), "hello\n");
-  run("git", ["add", "README.md"], { cwd: repo });
-  run("git", ["commit", "-m", "init"], { cwd: repo });
-
-  const result = run("node", [SCRIPT, "task", "challenge the current design"], {
-    cwd: repo,
-    env: buildEnv(binDir)
-  });
-
-  assert.equal(result.status, 0, result.stderr);
-  assert.equal(result.stdout, "Handled the requested task.\nTask prompt accepted.\n");
-});
-
-test("task ignores later subagent messages when choosing the final returned output", () => {
-  const repo = makeTempDir();
-  const binDir = makeTempDir();
-  installFakeCodex(binDir, "with-late-subagent-message");
-  initGitRepo(repo);
-  fs.writeFileSync(path.join(repo, "README.md"), "hello\n");
-  run("git", ["add", "README.md"], { cwd: repo });
-  run("git", ["commit", "-m", "init"], { cwd: repo });
-
-  const result = run("node", [SCRIPT, "task", "challenge the current design"], {
-    cwd: repo,
-    env: buildEnv(binDir)
-  });
-
-  assert.equal(result.status, 0, result.stderr);
-  assert.equal(result.stdout, "Handled the requested task.\nTask prompt accepted.\n");
-});
-
-test("task can finish after subagent work even if the parent turn/completed event is missing", () => {
-  const repo = makeTempDir();
-  const binDir = makeTempDir();
-  installFakeCodex(binDir, "with-subagent-no-main-turn-completed");
-  initGitRepo(repo);
-  fs.writeFileSync(path.join(repo, "README.md"), "hello\n");
-  run("git", ["add", "README.md"], { cwd: repo });
-  run("git", ["commit", "-m", "init"], { cwd: repo });
-
-  const result = run("node", [SCRIPT, "task", "challenge the current design"], {
-    cwd: repo,
-    env: buildEnv(binDir)
-  });
-
-  assert.equal(result.status, 0, result.stderr);
-  assert.equal(result.stdout, "Handled the requested task.\nTask prompt accepted.\n");
-});
-
-test("task using the shared broker still completes when Codex spawns subagents", () => {
-  const repo = makeTempDir();
-  const binDir = makeTempDir();
-  installFakeCodex(binDir, "with-subagent");
-  initGitRepo(repo);
-  fs.writeFileSync(path.join(repo, "README.md"), "hello\n");
-  run("git", ["add", "README.md"], { cwd: repo });
-  run("git", ["commit", "-m", "init"], { cwd: repo });
-  fs.writeFileSync(path.join(repo, "README.md"), "hello again\n");
-
-  const env = buildEnv(binDir);
-  const review = run("node", [SCRIPT, "review"], {
-    cwd: repo,
-    env
-  });
-  assert.equal(review.status, 0, review.stderr);
-
-  if (!loadBrokerSession(repo)) {
-    return;
-  }
-
-  const result = run("node", [SCRIPT, "task", "challenge the current design"], {
-    cwd: repo,
-    env
-  });
-
-  assert.equal(result.status, 0, result.stderr);
-  assert.equal(result.stdout, "Handled the requested task.\nTask prompt accepted.\n");
-});
-
-test("task --background enqueues a detached worker and exposes per-job status", async () => {
-  const repo = makeTempDir();
-  const binDir = makeTempDir();
-  installFakeCodex(binDir, "slow-task");
-  initGitRepo(repo);
-  fs.writeFileSync(path.join(repo, "README.md"), "hello\n");
-  run("git", ["add", "README.md"], { cwd: repo });
-  run("git", ["commit", "-m", "init"], { cwd: repo });
-
-  const launched = run("node", [SCRIPT, "task", "--background", "--json", "investigate the failing test"], {
-    cwd: repo,
-    env: buildEnv(binDir)
-  });
-
-  assert.equal(launched.status, 0, launched.stderr);
-  const launchPayload = JSON.parse(launched.stdout);
-  assert.equal(launchPayload.status, "queued");
-  assert.match(launchPayload.jobId, /^task-/);
-
-  const waitedStatus = run(
-    "node",
-    [SCRIPT, "status", launchPayload.jobId, "--wait", "--timeout-ms", "15000", "--json"],
-    {
-      cwd: repo,
-      env: buildEnv(binDir)
-    }
-  );
-
-  assert.equal(waitedStatus.status, 0, waitedStatus.stderr);
-  const waitedPayload = JSON.parse(waitedStatus.stdout);
-  assert.equal(waitedPayload.job.id, launchPayload.jobId);
-  assert.equal(waitedPayload.job.status, "completed");
-
-  const resultPayload = await waitFor(() => {
-    const result = run("node", [SCRIPT, "result", launchPayload.jobId, "--json"], {
-      cwd: repo,
-      env: buildEnv(binDir)
-    });
-    if (result.status !== 0) {
-      return null;
-    }
-    return JSON.parse(result.stdout);
-  });
-
-  assert.equal(resultPayload.job.id, launchPayload.jobId);
-  assert.equal(resultPayload.job.status, "completed");
-  assert.match(resultPayload.storedJob.rendered, /Handled the requested task/);
-});
-
-test("review rejects focus text because it is native-review only", () => {
-  const repo = makeTempDir();
-  const binDir = makeTempDir();
-  installFakeCodex(binDir);
-  initGitRepo(repo);
-  fs.writeFileSync(path.join(repo, "README.md"), "hello\n");
-  run("git", ["add", "README.md"], { cwd: repo });
-  run("git", ["commit", "-m", "init"], { cwd: repo });
-  fs.writeFileSync(path.join(repo, "README.md"), "hello again\n");
-
-  const result = run("node", [SCRIPT, "review", "--scope working-tree focus on auth"], {
-    cwd: repo,
-    env: buildEnv(binDir)
-  });
-
-  assert.equal(result.status > 0, true);
-  assert.match(result.stderr, /does not support custom focus text/i);
-  assert.match(result.stderr, /\/codex:adversarial-review focus on auth/i);
-});
-
-test("review rejects staged-only scope because it is native-review only", () => {
-  const repo = makeTempDir();
-  const binDir = makeTempDir();
-  installFakeCodex(binDir);
-  initGitRepo(repo);
-  fs.writeFileSync(path.join(repo, "README.md"), "hello\n");
-  run("git", ["add", "README.md"], { cwd: repo });
-  run("git", ["commit", "-m", "init"], { cwd: repo });
-  fs.writeFileSync(path.join(repo, "README.md"), "hello again\n");
-  run("git", ["add", "README.md"], { cwd: repo });
-
-  const result = run("node", [SCRIPT, "review", "--scope", "staged"], {
-    cwd: repo,
-    env: buildEnv(binDir)
-  });
-
-  assert.equal(result.status > 0, true);
-  assert.match(result.stderr, /Unsupported review scope "staged"/i);
-  assert.match(result.stderr, /Use one of: auto, working-tree, branch, or pass --base <ref>/i);
-});
-
-test("adversarial review rejects staged-only scope to match review target selection", () => {
-  const repo = makeTempDir();
-  const binDir = makeTempDir();
-  installFakeCodex(binDir);
-  initGitRepo(repo);
-  fs.writeFileSync(path.join(repo, "README.md"), "hello\n");
-  run("git", ["add", "README.md"], { cwd: repo });
-  run("git", ["commit", "-m", "init"], { cwd: repo });
-  fs.writeFileSync(path.join(repo, "README.md"), "hello again\n");
-  run("git", ["add", "README.md"], { cwd: repo });
-
-  const result = run("node", [SCRIPT, "adversarial-review", "--scope", "staged"], {
-    cwd: repo,
-    env: buildEnv(binDir)
-  });
-
-  assert.equal(result.status > 0, true);
-  assert.match(result.stderr, /Unsupported review scope "staged"/i);
-  assert.match(result.stderr, /Use one of: auto, working-tree, branch, or pass --base <ref>/i);
-});
-
-test("review accepts --background while still running as a tracked review job", () => {
-  const repo = makeTempDir();
-  const binDir = makeTempDir();
-  installFakeCodex(binDir);
-  initGitRepo(repo);
-  fs.writeFileSync(path.join(repo, "README.md"), "hello\n");
-  run("git", ["add", "README.md"], { cwd: repo });
-  run("git", ["commit", "-m", "init"], { cwd: repo });
-  fs.writeFileSync(path.join(repo, "README.md"), "hello again\n");
-
-  const launched = run("node", [SCRIPT, "review", "--background", "--json"], {
-    cwd: repo,
-    env: buildEnv(binDir)
-  });
-
-  assert.equal(launched.status, 0, launched.stderr);
-  const launchPayload = JSON.parse(launched.stdout);
-  assert.equal(launchPayload.review, "Review");
-  assert.match(launchPayload.codex.stdout, /No material issues found/);
-
-  const status = run("node", [SCRIPT, "status"], {
-    cwd: repo,
-    env: buildEnv(binDir)
-  });
-
-  assert.equal(status.status, 0, status.stderr);
-  assert.match(status.stdout, /# Codex Status/);
-  assert.match(status.stdout, /Codex Review/);
-  assert.match(status.stdout, /completed/);
-});
-
-test("status shows phases, hints, and the latest finished job", () => {
-  const workspace = makeTempDir();
-  const stateDir = resolveStateDir(workspace);
-  const jobsDir = path.join(stateDir, "jobs");
-  fs.mkdirSync(jobsDir, { recursive: true });
-
-  const logFile = path.join(jobsDir, "review-live.log");
-  fs.writeFileSync(
-    logFile,
-    [
-      "[2026-03-18T15:30:00.000Z] Starting Codex Review.",
-      "[2026-03-18T15:30:01.000Z] Thread ready (thr_1).",
-      "[2026-03-18T15:30:02.000Z] Turn started (turn_1).",
-      "[2026-03-18T15:30:03.000Z] Reviewer started: current changes"
-    ].join("\n"),
-    "utf8"
-  );
-
-  const finishedJobFile = path.join(jobsDir, "review-done.json");
-  fs.writeFileSync(
-    finishedJobFile,
-    JSON.stringify(
-      {
-        id: "review-done",
-        status: "completed",
-        title: "Codex Review",
-        rendered: "# Codex Review\n\nReviewed uncommitted changes.\nNo material issues found.\n"
-      },
-      null,
-      2
-    ),
-    "utf8"
-  );
-
-  fs.writeFileSync(
-    path.join(stateDir, "state.json"),
-    `${JSON.stringify(
-      {
-        version: 1,
-        config: { stopReviewGate: false },
-        jobs: [
-          {
-            id: "review-live",
-            kind: "review",
-            kindLabel: "review",
-            status: "running",
-            title: "Codex Review",
-            jobClass: "review",
-            phase: "reviewing",
-            threadId: "thr_1",
-            summary: "Review working tree diff",
-            logFile,
-            createdAt: "2026-03-18T15:30:00.000Z",
-            updatedAt: "2026-03-18T15:30:03.000Z"
-          },
-          {
-            id: "review-done",
-            status: "completed",
-            title: "Codex Review",
-            jobClass: "review",
-            threadId: "thr_done",
-            summary: "Review main...HEAD",
-            createdAt: "2026-03-18T15:10:00.000Z",
-            startedAt: "2026-03-18T15:10:05.000Z",
-            completedAt: "2026-03-18T15:11:10.000Z",
-            updatedAt: "2026-03-18T15:11:10.000Z"
-          }
-        ]
-      },
-      null,
-      2
-    )}\n`,
-    "utf8"
-  );
-
-  const result = run("node", [SCRIPT, "status"], {
-    cwd: workspace
-  });
-
-  assert.equal(result.status, 0, result.stderr);
-  assert.match(result.stdout, /Active jobs:/);
-  assert.match(result.stdout, /\| Job \| Kind \| Status \| Phase \| Elapsed \| Codex Session ID \| Summary \| Actions \|/);
-  assert.match(result.stdout, /\| review-live \| review \| running \| reviewing \| .* \| thr_1 \| Review working tree diff \|/);
-  assert.match(result.stdout, /`\/codex:status review-live`<br>`\/codex:cancel review-live`/);
-  assert.match(result.stdout, /Live details:/);
-  assert.match(result.stdout, /Latest finished:/);
-  assert.match(result.stdout, /Progress:/);
-  assert.match(result.stdout, /Session runtime: direct startup/);
-  assert.match(result.stdout, /Phase: reviewing/);
-  assert.match(result.stdout, /Codex session ID: thr_1/);
-  assert.match(result.stdout, /Resume in Codex: codex resume thr_1/);
-  assert.match(result.stdout, /Thread ready \(thr_1\)\./);
-  assert.match(result.stdout, /Reviewer started: current changes/);
-  assert.match(result.stdout, /Duration: 1m 5s/);
-  assert.match(result.stdout, /Codex session ID: thr_done/);
-  assert.match(result.stdout, /Resume in Codex: codex resume thr_done/);
-});
-
-test("status without a job id only shows jobs from the current Claude session", () => {
-  const workspace = makeTempDir();
-  const stateDir = resolveStateDir(workspace);
-  const jobsDir = path.join(stateDir, "jobs");
-  fs.mkdirSync(jobsDir, { recursive: true });
-
-  const currentLog = path.join(jobsDir, "review-current.log");
-  const otherLog = path.join(jobsDir, "review-other.log");
-  fs.writeFileSync(currentLog, "[2026-03-18T15:30:00.000Z] Reviewer started: current changes\n", "utf8");
-  fs.writeFileSync(otherLog, "[2026-03-18T15:31:00.000Z] Reviewer started: old changes\n", "utf8");
-
-  fs.writeFileSync(
-    path.join(stateDir, "state.json"),
-    `${JSON.stringify(
-      {
-        version: 1,
-        config: { stopReviewGate: false },
-        jobs: [
-          {
-            id: "review-current",
-            kind: "review",
-            kindLabel: "review",
-            status: "running",
-            title: "Codex Review",
-            jobClass: "review",
-            phase: "reviewing",
-            sessionId: "sess-current",
-            threadId: "thr_current",
-            summary: "Current session review",
-            logFile: currentLog,
-            createdAt: "2026-03-18T15:30:00.000Z",
-            updatedAt: "2026-03-18T15:30:00.000Z"
-          },
-          {
-            id: "review-other",
-            kind: "review",
-            kindLabel: "review",
-            status: "completed",
-            title: "Codex Review",
-            jobClass: "review",
-            sessionId: "sess-other",
-            threadId: "thr_other",
-            summary: "Previous session review",
-            createdAt: "2026-03-18T15:20:00.000Z",
-            startedAt: "2026-03-18T15:20:05.000Z",
-            completedAt: "2026-03-18T15:21:00.000Z",
-            updatedAt: "2026-03-18T15:21:00.000Z"
-          }
-        ]
-      },
-      null,
-      2
-    )}\n`,
-    "utf8"
-  );
-
-  const result = run("node", [SCRIPT, "status"], {
-    cwd: workspace,
-    env: {
-      ...process.env,
-      CODEX_COMPANION_SESSION_ID: "sess-current"
-    }
-  });
-
-  assert.equal(result.status, 0, result.stderr);
-  assert.deepEqual(
-    [...new Set(result.stdout.match(/review-(?:current|other)/g) ?? [])],
-    ["review-current"]
-  );
-});
-
-test("status preserves adversarial review kind labels", () => {
-  const workspace = makeTempDir();
-  const stateDir = resolveStateDir(workspace);
-  const jobsDir = path.join(stateDir, "jobs");
-  fs.mkdirSync(jobsDir, { recursive: true });
-
-  const logFile = path.join(jobsDir, "review-adv.log");
-  fs.writeFileSync(logFile, "[2026-03-18T15:30:00.000Z] Reviewer started: adversarial review\n", "utf8");
-
-  fs.writeFileSync(
-    path.join(stateDir, "state.json"),
-    `${JSON.stringify(
-      {
-        version: 1,
-        config: { stopReviewGate: false },
-        jobs: [
-          {
-            id: "review-adv-live",
-            kind: "adversarial-review",
-            status: "running",
-            title: "Codex Adversarial Review",
-            jobClass: "review",
-            phase: "reviewing",
-            threadId: "thr_adv_live",
-            summary: "Adversarial review current changes",
-            logFile,
-            createdAt: "2026-03-18T15:30:00.000Z",
-            updatedAt: "2026-03-18T15:30:00.000Z"
-          },
-          {
-            id: "review-adv",
-            kind: "adversarial-review",
-            status: "completed",
-            title: "Codex Adversarial Review",
-            jobClass: "review",
-            threadId: "thr_adv_done",
-            summary: "Adversarial review working tree diff",
-            createdAt: "2026-03-18T15:10:00.000Z",
-            startedAt: "2026-03-18T15:10:05.000Z",
-            completedAt: "2026-03-18T15:11:10.000Z",
-            updatedAt: "2026-03-18T15:11:10.000Z"
-          }
-        ]
-      },
-      null,
-      2
-    )}\n`,
-    "utf8"
-  );
-
-  const result = run("node", [SCRIPT, "status"], {
-    cwd: workspace
-  });
-
-  assert.equal(result.status, 0, result.stderr);
-  assert.match(result.stdout, /\| review-adv-live \| adversarial-review \| running \| reviewing \|/);
-  assert.match(result.stdout, /- review-adv \| completed \| adversarial-review \| Codex Adversarial Review/);
-  assert.match(result.stdout, /Codex session ID: thr_adv_live/);
-  assert.match(result.stdout, /Codex session ID: thr_adv_done/);
-});
-
-test("status --wait times out cleanly when a job is still active", () => {
-  const workspace = makeTempDir();
-  const stateDir = resolveStateDir(workspace);
-  const jobsDir = path.join(stateDir, "jobs");
-  fs.mkdirSync(jobsDir, { recursive: true });
-
-  const logFile = path.join(jobsDir, "task-live.log");
-  fs.writeFileSync(logFile, "[2026-03-18T15:30:00.000Z] Starting Codex Task.\n", "utf8");
-  fs.writeFileSync(
-    path.join(jobsDir, "task-live.json"),
-    JSON.stringify(
-      {
-        id: "task-live",
-        status: "running",
-        title: "Codex Task",
-        logFile
-      },
-      null,
-      2
-    ),
-    "utf8"
-  );
-
-  fs.writeFileSync(
-    path.join(stateDir, "state.json"),
-    `${JSON.stringify(
-      {
-        version: 1,
-        config: { stopReviewGate: false },
-        jobs: [
-          {
-            id: "task-live",
-            status: "running",
-            title: "Codex Task",
-            jobClass: "task",
-            summary: "Investigate flaky test",
-            logFile,
-            createdAt: "2026-03-18T15:30:00.000Z",
-            startedAt: "2026-03-18T15:30:01.000Z",
-            updatedAt: "2026-03-18T15:30:02.000Z"
-          }
-        ]
-      },
-      null,
-      2
-    )}\n`,
-    "utf8"
-  );
-
-  const result = run("node", [SCRIPT, "status", "task-live", "--wait", "--timeout-ms", "25", "--json"], {
-    cwd: workspace
-  });
-
-  assert.equal(result.status, 0, result.stderr);
-  const payload = JSON.parse(result.stdout);
-  assert.equal(payload.job.id, "task-live");
-  assert.equal(payload.job.status, "running");
-  assert.equal(payload.waitTimedOut, true);
-});
-
-test("result returns the stored output for the latest finished job by default", () => {
-  const workspace = makeTempDir();
-  const stateDir = resolveStateDir(workspace);
-  const jobsDir = path.join(stateDir, "jobs");
-  fs.mkdirSync(jobsDir, { recursive: true });
-
-  fs.writeFileSync(
-    path.join(jobsDir, "review-finished.json"),
-    JSON.stringify(
-      {
-        id: "review-finished",
-        status: "completed",
-        title: "Codex Review",
-        rendered: "# Codex Review\n\nReviewed uncommitted changes.\nNo material issues found.\n",
-        result: {
-          codex: {
-            stdout: "Reviewed uncommitted changes.\nNo material issues found."
-          }
-        },
-        threadId: "thr_review_finished"
-      },
-      null,
-      2
-    ),
-    "utf8"
-  );
-
-  fs.writeFileSync(
-    path.join(stateDir, "state.json"),
-    `${JSON.stringify(
-      {
-        version: 1,
-        config: { stopReviewGate: false },
-        jobs: [
-          {
-            id: "review-finished",
-            status: "completed",
-            title: "Codex Review",
-            jobClass: "review",
-            threadId: "thr_review_finished",
-            summary: "Review working tree diff",
-            createdAt: "2026-03-18T15:00:00.000Z",
-            updatedAt: "2026-03-18T15:01:00.000Z"
-          }
-        ]
-      },
-      null,
-      2
-    )}\n`,
-    "utf8"
-  );
-
-  const result = run("node", [SCRIPT, "result"], {
-    cwd: workspace
-  });
-
-  assert.equal(result.status, 0, result.stderr);
-  assert.equal(
-    result.stdout,
-    "Reviewed uncommitted changes.\nNo material issues found.\n\nCodex session ID: thr_review_finished\nResume in Codex: codex resume thr_review_finished\n"
-  );
-});
-
-test("result without a job id prefers the latest finished job from the current Claude session", () => {
-  const workspace = makeTempDir();
-  const stateDir = resolveStateDir(workspace);
-  const jobsDir = path.join(stateDir, "jobs");
-  fs.mkdirSync(jobsDir, { recursive: true });
-
-  fs.writeFileSync(
-    path.join(jobsDir, "review-current.json"),
-    JSON.stringify(
-      {
-        id: "review-current",
-        status: "completed",
-        title: "Codex Review",
-        threadId: "thr_current",
-        result: {
-          codex: {
-            stdout: "Current session output."
-          }
-        }
-      },
-      null,
-      2
-    ),
-    "utf8"
-  );
-
-  fs.writeFileSync(
-    path.join(jobsDir, "review-other.json"),
-    JSON.stringify(
-      {
-        id: "review-other",
-        status: "completed",
-        title: "Codex Review",
-        threadId: "thr_other",
-        result: {
-          codex: {
-            stdout: "Old session output."
-          }
-        }
-      },
-      null,
-      2
-    ),
-    "utf8"
-  );
-
-  fs.writeFileSync(
-    path.join(stateDir, "state.json"),
-    `${JSON.stringify(
-      {
-        version: 1,
-        config: { stopReviewGate: false },
-        jobs: [
-          {
-            id: "review-current",
-            status: "completed",
-            title: "Codex Review",
-            jobClass: "review",
-            sessionId: "sess-current",
-            threadId: "thr_current",
-            summary: "Current session review",
-            createdAt: "2026-03-18T15:10:00.000Z",
-            updatedAt: "2026-03-18T15:11:00.000Z"
-          },
-          {
-            id: "review-other",
-            status: "completed",
-            title: "Codex Review",
-            jobClass: "review",
-            sessionId: "sess-other",
-            threadId: "thr_other",
-            summary: "Old session review",
-            createdAt: "2026-03-18T15:20:00.000Z",
-            updatedAt: "2026-03-18T15:21:00.000Z"
-          }
-        ]
-      },
-      null,
-      2
-    )}\n`,
-    "utf8"
-  );
-
-  const result = run("node", [SCRIPT, "result"], {
-    cwd: workspace,
-    env: {
-      ...process.env,
-      CODEX_COMPANION_SESSION_ID: "sess-current"
-    }
-  });
-
-  assert.equal(result.status, 0, result.stderr);
-  assert.equal(
-    result.stdout,
-    "Current session output.\n\nCodex session ID: thr_current\nResume in Codex: codex resume thr_current\n"
-  );
-});
-
-test("result for a finished write-capable task returns the raw Codex final response", () => {
-  const repo = makeTempDir();
-  const binDir = makeTempDir();
-  installFakeCodex(binDir);
-  initGitRepo(repo);
-  fs.writeFileSync(path.join(repo, "README.md"), "hello\n");
-  run("git", ["add", "README.md"], { cwd: repo });
-  run("git", ["commit", "-m", "init"], { cwd: repo });
-
-  const taskRun = run("node", [SCRIPT, "task", "--write", "fix the flaky integration test"], {
-    cwd: repo,
-    env: buildEnv(binDir)
-  });
-  assert.equal(taskRun.status, 0, taskRun.stderr);
-
-  const result = run("node", [SCRIPT, "result"], {
-    cwd: repo,
-    env: buildEnv(binDir)
-  });
-
-  assert.equal(result.status, 0, result.stderr);
-  assert.match(result.stdout, /^Handled the requested task\.\nTask prompt accepted\.\n/);
-  assert.match(result.stdout, /Codex session ID: thr_[a-z0-9]+/i);
-  assert.match(result.stdout, /Resume in Codex: codex resume thr_[a-z0-9]+/i);
-});
-
-test("cancel stops an active background job and marks it cancelled", async (t) => {
-  const workspace = makeTempDir();
-  const stateDir = resolveStateDir(workspace);
-  const jobsDir = path.join(stateDir, "jobs");
-  fs.mkdirSync(jobsDir, { recursive: true });
-
-  const sleeper = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
-    cwd: workspace,
-    detached: true,
-    stdio: "ignore"
-  });
-  sleeper.unref();
-
-  t.after(() => {
-    try {
-      process.kill(-sleeper.pid, "SIGTERM");
-    } catch {
-      try {
-        process.kill(sleeper.pid, "SIGTERM");
-      } catch {
-        // Ignore missing process.
-      }
-    }
-  });
-
-  const logFile = path.join(jobsDir, "task-live.log");
-  const jobFile = path.join(jobsDir, "task-live.json");
-  fs.writeFileSync(logFile, "[2026-03-18T15:30:00.000Z] Starting Codex Task.\n", "utf8");
-  fs.writeFileSync(
-    jobFile,
-    JSON.stringify(
-      {
-        id: "task-live",
-        status: "running",
-        title: "Codex Task",
-        logFile
-      },
-      null,
-      2
-    ),
-    "utf8"
-  );
-  fs.writeFileSync(
-    path.join(stateDir, "state.json"),
-    `${JSON.stringify(
-      {
-        version: 1,
-        config: { stopReviewGate: false },
-        jobs: [
-          {
-            id: "task-live",
-            status: "running",
-            title: "Codex Task",
-            jobClass: "task",
-            summary: "Investigate flaky test",
-            pid: sleeper.pid,
-            logFile,
-            createdAt: "2026-03-18T15:30:00.000Z",
-            startedAt: "2026-03-18T15:30:01.000Z",
-            updatedAt: "2026-03-18T15:30:02.000Z"
-          }
-        ]
-      },
-      null,
-      2
-    )}\n`,
-    "utf8"
-  );
-
-  const cancelResult = run("node", [SCRIPT, "cancel", "task-live", "--json"], {
-    cwd: workspace
-  });
-
-  assert.equal(cancelResult.status, 0, cancelResult.stderr);
-  assert.equal(JSON.parse(cancelResult.stdout).status, "cancelled");
-
-  await waitFor(() => {
-    try {
-      process.kill(sleeper.pid, 0);
-      return false;
-    } catch (error) {
-      return error?.code === "ESRCH";
-    }
-  });
-
-  const state = JSON.parse(fs.readFileSync(path.join(stateDir, "state.json"), "utf8"));
-  const cancelled = state.jobs.find((job) => job.id === "task-live");
-  assert.equal(cancelled.status, "cancelled");
-  assert.equal(cancelled.pid, null);
-
-  const stored = JSON.parse(fs.readFileSync(jobFile, "utf8"));
-  assert.equal(stored.status, "cancelled");
-  assert.match(fs.readFileSync(logFile, "utf8"), /Cancelled by user/);
-});
-
-test("cancel without a job id ignores active jobs from other Claude sessions", () => {
-  const workspace = makeTempDir();
-  const stateDir = resolveStateDir(workspace);
-  const jobsDir = path.join(stateDir, "jobs");
-  fs.mkdirSync(jobsDir, { recursive: true });
-
-  const logFile = path.join(jobsDir, "task-other.log");
-  fs.writeFileSync(logFile, "", "utf8");
-  fs.writeFileSync(
-    path.join(stateDir, "state.json"),
-    `${JSON.stringify(
-      {
-        version: 1,
-        config: { stopReviewGate: false },
-        jobs: [
-          {
-            id: "task-other",
-            status: "running",
-            title: "Codex Task",
-            jobClass: "task",
-            sessionId: "sess-other",
-            summary: "Other session run",
-            updatedAt: "2026-03-24T20:05:00.000Z",
-            logFile
-          }
-        ]
-      },
-      null,
-      2
-    )}\n`,
-    "utf8"
-  );
-
-  const env = {
-    ...process.env,
-    CODEX_COMPANION_SESSION_ID: "sess-current"
-  };
-  const status = run("node", [SCRIPT, "status", "--json"], {
-    cwd: workspace,
-    env
-  });
-  assert.equal(status.status, 0, status.stderr);
-  assert.deepEqual(JSON.parse(status.stdout).running, []);
-
-  const cancel = run("node", [SCRIPT, "cancel", "--json"], {
-    cwd: workspace,
-    env
-  });
-  assert.equal(cancel.status, 1);
-  assert.match(cancel.stderr, /No active Codex jobs to cancel for this session\./);
-
-  const state = JSON.parse(fs.readFileSync(path.join(stateDir, "state.json"), "utf8"));
-  assert.equal(state.jobs[0].status, "running");
-});
-
-test("cancel with a job id can still target an active job from another Claude session", () => {
-  const workspace = makeTempDir();
-  const stateDir = resolveStateDir(workspace);
-  const jobsDir = path.join(stateDir, "jobs");
-  fs.mkdirSync(jobsDir, { recursive: true });
-
-  const logFile = path.join(jobsDir, "task-other.log");
-  fs.writeFileSync(logFile, "", "utf8");
-  fs.writeFileSync(
-    path.join(stateDir, "state.json"),
-    `${JSON.stringify(
-      {
-        version: 1,
-        config: { stopReviewGate: false },
-        jobs: [
-          {
-            id: "task-other",
-            status: "running",
-            title: "Codex Task",
-            jobClass: "task",
-            sessionId: "sess-other",
-            summary: "Other session run",
-            updatedAt: "2026-03-24T20:05:00.000Z",
-            logFile
-          }
-        ]
-      },
-      null,
-      2
-    )}\n`,
-    "utf8"
-  );
-
-  const env = {
-    ...process.env,
-    CODEX_COMPANION_SESSION_ID: "sess-current"
-  };
-  const cancel = run("node", [SCRIPT, "cancel", "task-other", "--json"], {
-    cwd: workspace,
-    env
-  });
-  assert.equal(cancel.status, 0, cancel.stderr);
-  assert.equal(JSON.parse(cancel.stdout).jobId, "task-other");
-
-  const state = JSON.parse(fs.readFileSync(path.join(stateDir, "state.json"), "utf8"));
-  assert.equal(state.jobs[0].status, "cancelled");
-});
-
-test("cancel sends turn interrupt to the shared app-server before killing a brokered task", async () => {
-  const repo = makeTempDir();
-  const binDir = makeTempDir();
-  const fakeStatePath = path.join(binDir, "fake-codex-state.json");
-  installFakeCodex(binDir, "interruptible-slow-task");
-  initGitRepo(repo);
-  fs.writeFileSync(path.join(repo, "README.md"), "hello\n");
-  run("git", ["add", "README.md"], { cwd: repo });
-  run("git", ["commit", "-m", "init"], { cwd: repo });
-
-  const env = buildEnv(binDir);
-  const launched = run("node", [SCRIPT, "task", "--background", "--json", "investigate the flaky worker timeout"], {
-    cwd: repo,
-    env
-  });
-
-  assert.equal(launched.status, 0, launched.stderr);
-  const launchPayload = JSON.parse(launched.stdout);
-  const jobId = launchPayload.jobId;
-  assert.ok(jobId);
-
-  const stateDir = resolveStateDir(repo);
-  const runningJob = await waitFor(() => {
-    const state = JSON.parse(fs.readFileSync(path.join(stateDir, "state.json"), "utf8"));
-    const job = state.jobs.find((candidate) => candidate.id === jobId);
-    if (job?.status === "running" && job.threadId && job.turnId) {
-      return job;
-    }
-    return null;
-  }, { timeoutMs: 15000 });
-
-  const cancelResult = run("node", [SCRIPT, "cancel", jobId, "--json"], {
-    cwd: repo,
-    env
-  });
-
-  assert.equal(cancelResult.status, 0, cancelResult.stderr);
-  const cancelPayload = JSON.parse(cancelResult.stdout);
-  assert.equal(cancelPayload.status, "cancelled");
-  assert.equal(cancelPayload.turnInterruptAttempted, true);
-  assert.equal(cancelPayload.turnInterrupted, true);
-
-  await waitFor(() => {
-    const fakeState = JSON.parse(fs.readFileSync(fakeStatePath, "utf8"));
-    return fakeState.lastInterrupt ?? null;
-  });
-
-  const fakeState = JSON.parse(fs.readFileSync(fakeStatePath, "utf8"));
-  assert.deepEqual(fakeState.lastInterrupt, {
-    threadId: runningJob.threadId,
-    turnId: runningJob.turnId
-  });
-
-  const cleanup = run("node", [SESSION_HOOK, "SessionEnd"], {
-    cwd: repo,
+  const result = run("node", [STOP_HOOK], {
+    cwd,
     env,
-    input: JSON.stringify({
-      hook_event_name: "SessionEnd",
-      cwd: repo
-    })
+    input: JSON.stringify({ cwd, last_assistant_message: "I edited src/main.ts and added a debug assert." })
   });
-  assert.equal(cleanup.status, 0, cleanup.stderr);
+  assert.equal(result.status, 0, result.stderr);
+  const decision = JSON.parse(result.stdout);
+  assert.equal(decision.decision, "block");
+  assert.match(decision.reason, /BLOCK|debug|issues/i);
 });
 
-test("session end fully cleans up jobs for the ending session", async (t) => {
-  const repo = makeTempDir();
-  initGitRepo(repo);
-  fs.writeFileSync(path.join(repo, "README.md"), "hello\n");
-  run("git", ["add", "README.md"], { cwd: repo });
-  run("git", ["commit", "-m", "init"], { cwd: repo });
+/**
+ * The gate runs as a read-only task. A gate model that reaches for a command
+ * outside the allow-list has its turn ended by the denial; without a resume,
+ * that read as "the review task failed" and blocked the session.
+ */
+test("stop review gate recovers from a denied command instead of blocking", () => {
+  const { binDir, env } = setupFake("stop-gate-denied-then-allow");
+  const cwd = prepareRepo();
 
-  const stateDir = resolveStateDir(repo);
-  const jobsDir = path.join(stateDir, "jobs");
-  fs.mkdirSync(jobsDir, { recursive: true });
+  run("node", [SCRIPT, "setup", "--enable-review-gate", "--json"], { cwd, env });
 
-  const completedLog = path.join(jobsDir, "completed.log");
-  const runningLog = path.join(jobsDir, "running.log");
-  const otherSessionLog = path.join(jobsDir, "other.log");
-  const completedJobFile = path.join(jobsDir, "review-completed.json");
-  const runningJobFile = path.join(jobsDir, "review-running.json");
-  const otherJobFile = path.join(jobsDir, "review-other.json");
-  fs.writeFileSync(completedLog, "completed\n", "utf8");
-  fs.writeFileSync(runningLog, "running\n", "utf8");
-  fs.writeFileSync(otherSessionLog, "other\n", "utf8");
-  fs.writeFileSync(completedJobFile, JSON.stringify({ id: "review-completed" }, null, 2), "utf8");
-  fs.writeFileSync(otherJobFile, JSON.stringify({ id: "review-other" }, null, 2), "utf8");
-
-  const sleeper = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
-    cwd: repo,
-    detached: true,
-    stdio: "ignore"
-  });
-  sleeper.unref();
-  fs.writeFileSync(runningJobFile, JSON.stringify({ id: "review-running" }, null, 2), "utf8");
-
-  t.after(() => {
-    try {
-      process.kill(-sleeper.pid, "SIGTERM");
-    } catch {
-      try {
-        process.kill(sleeper.pid, "SIGTERM");
-      } catch {
-        // Ignore missing process.
-      }
-    }
-  });
-
-  fs.writeFileSync(
-    path.join(stateDir, "state.json"),
-    `${JSON.stringify(
-      {
-        version: 1,
-        config: { stopReviewGate: false },
-        jobs: [
-          {
-            id: "review-completed",
-            status: "completed",
-            title: "Codex Review",
-            sessionId: "sess-current",
-            logFile: completedLog,
-            createdAt: "2026-03-18T15:30:00.000Z",
-            updatedAt: "2026-03-18T15:31:00.000Z"
-          },
-          {
-            id: "review-running",
-            status: "running",
-            title: "Codex Review",
-            sessionId: "sess-current",
-            pid: sleeper.pid,
-            logFile: runningLog,
-            createdAt: "2026-03-18T15:32:00.000Z",
-            updatedAt: "2026-03-18T15:33:00.000Z"
-          },
-          {
-            id: "review-other",
-            status: "completed",
-            title: "Codex Review",
-            sessionId: "sess-other",
-            logFile: otherSessionLog,
-            createdAt: "2026-03-18T15:34:00.000Z",
-            updatedAt: "2026-03-18T15:35:00.000Z"
-          }
-        ]
-      },
-      null,
-      2
-    )}\n`,
-    "utf8"
-  );
-
-  const result = run("node", [SESSION_HOOK, "SessionEnd"], {
-    cwd: repo,
-    env: {
-      ...process.env,
-      CODEX_COMPANION_SESSION_ID: "sess-current"
-    },
-    input: JSON.stringify({
-      hook_event_name: "SessionEnd",
-      session_id: "sess-current",
-      cwd: repo
-    })
-  });
+  const result = run("node", [STOP_HOOK], { cwd, env, input: JSON.stringify({ cwd, last_assistant_message: "I updated the README." }) });
 
   assert.equal(result.status, 0, result.stderr);
-  assert.equal(fs.existsSync(otherSessionLog), true);
-  assert.equal(fs.existsSync(otherJobFile), true);
-  assert.deepEqual(
-    fs.readdirSync(path.dirname(otherJobFile)).sort(),
-    [path.basename(otherJobFile), path.basename(otherSessionLog)].sort()
-  );
-
-  await waitFor(() => {
-    try {
-      process.kill(sleeper.pid, 0);
-      return false;
-    } catch (error) {
-      return error?.code === "ESRCH";
-    }
-  });
-
-  const state = JSON.parse(fs.readFileSync(path.join(stateDir, "state.json"), "utf8"));
-  assert.deepEqual(state.jobs.map((job) => job.id), ["review-other"]);
-  const otherJob = state.jobs[0];
-  assert.equal(otherJob.logFile, otherSessionLog);
+  assert.equal(result.stdout.trim(), "", "a denied command must not turn into a blocked stop");
+  assert.match(fakeState(binDir).promptHistory[1], /`npm test`/);
 });
 
-test("stop hook runs a stop-time review task and blocks on findings when the review gate is enabled", () => {
-  const repo = makeTempDir();
-  const binDir = makeTempDir();
-  const fakeStatePath = path.join(binDir, "fake-codex-state.json");
-  installFakeCodex(binDir);
-  initGitRepo(repo);
-  fs.writeFileSync(path.join(repo, "README.md"), "hello\n");
-  run("git", ["add", "README.md"], { cwd: repo });
-  run("git", ["commit", "-m", "init"], { cwd: repo });
+/**
+ * The agent narrates before it answers, so the verdict is rarely the first line
+ * of a run's captured output. Anchoring on line one turned "let me check the
+ * diff" into an unexpected answer and blocked the session on every pass.
+ */
+test("stop review gate reads the verdict the agent settled on, not its opening narration", () => {
+  const { env } = setupFake("stop-gate-narrated");
+  const cwd = prepareRepo();
 
-  const setup = run("node", [SCRIPT, "setup", "--enable-review-gate", "--json"], {
-    cwd: repo,
-    env: buildEnv(binDir)
-  });
-  assert.equal(setup.status, 0, setup.stderr);
-  const setupPayload = JSON.parse(setup.stdout);
-  assert.equal(setupPayload.reviewGateEnabled, true);
+  run("node", [SCRIPT, "setup", "--enable-review-gate", "--json"], { cwd, env });
 
-  const taskResult = run("node", [SCRIPT, "task", "--write", "fix the issue"], {
-    cwd: repo,
-    env: buildEnv(binDir)
-  });
-  assert.equal(taskResult.status, 0, taskResult.stderr);
-
-  const blocked = run("node", [STOP_HOOK], {
-    cwd: repo,
-    env: buildEnv(binDir),
-    input: JSON.stringify({
-      cwd: repo,
-      session_id: "sess-stop-review",
-      last_assistant_message: "I completed the refactor and updated the retry logic."
-    })
-  });
-  assert.equal(blocked.status, 0, blocked.stderr);
-  const blockedPayload = JSON.parse(blocked.stdout);
-  assert.equal(blockedPayload.decision, "block");
-  assert.match(blockedPayload.reason, /Codex stop-time review found issues that still need fixes/i);
-  assert.match(blockedPayload.reason, /Missing empty-state guard/i);
-
-  const fakeState = JSON.parse(fs.readFileSync(fakeStatePath, "utf8"));
-  assert.match(fakeState.lastTurnStart.prompt, /<task>/i);
-  assert.match(fakeState.lastTurnStart.prompt, /<compact_output_contract>/i);
-  assert.match(fakeState.lastTurnStart.prompt, /Only review the work from the previous Claude turn/i);
-  assert.match(fakeState.lastTurnStart.prompt, /I completed the refactor and updated the retry logic\./);
-
-  const status = run("node", [SCRIPT, "status"], {
-    cwd: repo,
-    env: {
-      ...buildEnv(binDir),
-      CODEX_COMPANION_SESSION_ID: "sess-stop-review"
-    }
-  });
-  assert.equal(status.status, 0, status.stderr);
-  assert.match(status.stdout, /Codex Stop Gate Review/);
-});
-
-test("stop hook logs running tasks to stderr without blocking when the review gate is disabled", () => {
-  const repo = makeTempDir();
-  initGitRepo(repo);
-  fs.writeFileSync(path.join(repo, "README.md"), "hello\n");
-  run("git", ["add", "README.md"], { cwd: repo });
-  run("git", ["commit", "-m", "init"], { cwd: repo });
-
-  const stateDir = resolveStateDir(repo);
-  const jobsDir = path.join(stateDir, "jobs");
-  fs.mkdirSync(jobsDir, { recursive: true });
-
-  const runningLog = path.join(jobsDir, "task-running.log");
-  fs.writeFileSync(runningLog, "running\n", "utf8");
-
-  fs.writeFileSync(
-    path.join(stateDir, "state.json"),
-    `${JSON.stringify(
-      {
-        version: 1,
-        config: {
-          stopReviewGate: false
-        },
-        jobs: [
-          {
-            id: "task-live",
-            status: "running",
-            title: "Codex Task",
-            jobClass: "task",
-            sessionId: "sess-current",
-            logFile: runningLog,
-            createdAt: "2026-03-18T15:32:00.000Z",
-            updatedAt: "2026-03-18T15:33:00.000Z"
-          }
-        ]
-      },
-      null,
-      2
-    )}\n`,
-    "utf8"
-  );
-
-  const blocked = run("node", [STOP_HOOK], {
-    cwd: repo,
-    env: {
-      ...process.env,
-      CODEX_COMPANION_SESSION_ID: "sess-current"
-    },
-    input: JSON.stringify({ cwd: repo })
-  });
-
-  assert.equal(blocked.status, 0, blocked.stderr);
-  assert.equal(blocked.stdout.trim(), "");
-  assert.match(blocked.stderr, /Codex task task-live is still running/i);
-  assert.match(blocked.stderr, /\/codex:status/i);
-  assert.match(blocked.stderr, /\/codex:cancel task-live/i);
-});
-
-test("stop hook allows the stop when the review gate is enabled and the stop-time review task is clean", () => {
-  const repo = makeTempDir();
-  const binDir = makeTempDir();
-  installFakeCodex(binDir, "adversarial-clean");
-  initGitRepo(repo);
-  fs.writeFileSync(path.join(repo, "README.md"), "hello\n");
-  run("git", ["add", "README.md"], { cwd: repo });
-  run("git", ["commit", "-m", "init"], { cwd: repo });
-
-  const setup = run("node", [SCRIPT, "setup", "--enable-review-gate", "--json"], {
-    cwd: repo,
-    env: buildEnv(binDir)
-  });
-  assert.equal(setup.status, 0, setup.stderr);
-
-  const allowed = run("node", [STOP_HOOK], {
-    cwd: repo,
-    env: buildEnv(binDir),
-    input: JSON.stringify({ cwd: repo, session_id: "sess-stop-clean" })
-  });
-
-  assert.equal(allowed.status, 0, allowed.stderr);
-  assert.equal(allowed.stdout.trim(), "");
-});
-
-test("stop hook does not block when Codex is unavailable even if the review gate is enabled", () => {
-  const repo = makeTempDir();
-  initGitRepo(repo);
-  fs.writeFileSync(path.join(repo, "README.md"), "hello\n");
-  run("git", ["add", "README.md"], { cwd: repo });
-  run("git", ["commit", "-m", "init"], { cwd: repo });
-
-  const setup = run(process.execPath, [SCRIPT, "setup", "--enable-review-gate", "--json"], {
-    cwd: repo
-  });
-  assert.equal(setup.status, 0, setup.stderr);
-
-  const allowed = run(process.execPath, [STOP_HOOK], {
-    cwd: repo,
-    env: {
-      ...process.env,
-      PATH: ""
-    },
-    input: JSON.stringify({ cwd: repo })
-  });
-
-  assert.equal(allowed.status, 0, allowed.stderr);
-  assert.equal(allowed.stdout.trim(), "");
-  assert.match(allowed.stderr, /Codex is not set up for the review gate/i);
-  assert.match(allowed.stderr, /Run \/codex:setup/i);
-});
-
-test("stop hook runs the actual task when auth status looks stale", () => {
-  const repo = makeTempDir();
-  const binDir = makeTempDir();
-  installFakeCodex(binDir, "refreshable-auth");
-  initGitRepo(repo);
-  fs.writeFileSync(path.join(repo, "README.md"), "hello\n");
-  run("git", ["add", "README.md"], { cwd: repo });
-  run("git", ["commit", "-m", "init"], { cwd: repo });
-
-  const setup = run("node", [SCRIPT, "setup", "--enable-review-gate", "--json"], {
-    cwd: repo,
-    env: buildEnv(binDir)
-  });
-  assert.equal(setup.status, 0, setup.stderr);
-
-  const allowed = run("node", [STOP_HOOK], {
-    cwd: repo,
-    env: buildEnv(binDir),
-    input: JSON.stringify({ cwd: repo })
-  });
-
-  assert.equal(allowed.status, 0, allowed.stderr);
-  assert.doesNotMatch(allowed.stderr, /Codex is not set up for the review gate/i);
-  const payload = JSON.parse(allowed.stdout);
-  assert.equal(payload.decision, "block");
-  assert.match(payload.reason, /Missing empty-state guard/i);
-});
-
-test("commands lazily start and reuse one shared app-server after first use", async () => {
-  const repo = makeTempDir();
-  const binDir = makeTempDir();
-  const fakeStatePath = path.join(binDir, "fake-codex-state.json");
-
-  installFakeCodex(binDir);
-  initGitRepo(repo);
-  fs.writeFileSync(path.join(repo, "README.md"), "hello\n");
-  run("git", ["add", "README.md"], { cwd: repo });
-  run("git", ["commit", "-m", "init"], { cwd: repo });
-  fs.writeFileSync(path.join(repo, "README.md"), "hello again\n");
-
-  const env = buildEnv(binDir);
-
-  const review = run("node", [SCRIPT, "review"], {
-    cwd: repo,
-    env
-  });
-  assert.equal(review.status, 0, review.stderr);
-
-  const brokerSession = loadBrokerSession(repo);
-  if (!brokerSession) {
-    return;
-  }
-
-  const adversarial = run("node", [SCRIPT, "adversarial-review"], {
-    cwd: repo,
-    env
-  });
-  assert.equal(adversarial.status, 0, adversarial.stderr);
-
-  const fakeState = JSON.parse(fs.readFileSync(fakeStatePath, "utf8"));
-  assert.equal(fakeState.appServerStarts, 1);
-
-  const cleanup = run("node", [SESSION_HOOK, "SessionEnd"], {
-    cwd: repo,
-    env,
-    input: JSON.stringify({
-      hook_event_name: "SessionEnd",
-      cwd: repo
-    })
-  });
-  assert.equal(cleanup.status, 0, cleanup.stderr);
-});
-
-test("setup reuses an existing shared app-server without starting another one", () => {
-  const repo = makeTempDir();
-  const binDir = makeTempDir();
-  const fakeStatePath = path.join(binDir, "fake-codex-state.json");
-
-  installFakeCodex(binDir);
-  initGitRepo(repo);
-  fs.writeFileSync(path.join(repo, "README.md"), "hello\n");
-  run("git", ["add", "README.md"], { cwd: repo });
-  run("git", ["commit", "-m", "init"], { cwd: repo });
-  fs.writeFileSync(path.join(repo, "README.md"), "hello again\n");
-
-  const env = buildEnv(binDir);
-
-  const review = run("node", [SCRIPT, "review"], {
-    cwd: repo,
-    env
-  });
-  assert.equal(review.status, 0, review.stderr);
-
-  const brokerSession = loadBrokerSession(repo);
-  if (!brokerSession) {
-    return;
-  }
-
-  const setup = run("node", [SCRIPT, "setup", "--json"], {
-    cwd: repo,
-    env
-  });
-  assert.equal(setup.status, 0, setup.stderr);
-
-  const fakeState = JSON.parse(fs.readFileSync(fakeStatePath, "utf8"));
-  assert.equal(fakeState.appServerStarts, 1);
-
-  const cleanup = run("node", [SESSION_HOOK, "SessionEnd"], {
-    cwd: repo,
-    env,
-    input: JSON.stringify({
-      hook_event_name: "SessionEnd",
-      cwd: repo
-    })
-  });
-  assert.equal(cleanup.status, 0, cleanup.stderr);
-});
-
-test("status reports shared session runtime when a lazy broker is active", () => {
-  const repo = makeTempDir();
-  const binDir = makeTempDir();
-  installFakeCodex(binDir);
-  initGitRepo(repo);
-  fs.writeFileSync(path.join(repo, "README.md"), "hello\n");
-  run("git", ["add", "README.md"], { cwd: repo });
-  run("git", ["commit", "-m", "init"], { cwd: repo });
-  fs.writeFileSync(path.join(repo, "README.md"), "hello again\n");
-
-  const review = run("node", [SCRIPT, "review"], {
-    cwd: repo,
-    env: buildEnv(binDir)
-  });
-  assert.equal(review.status, 0, review.stderr);
-
-  if (!loadBrokerSession(repo)) {
-    return;
-  }
-
-  const result = run("node", [SCRIPT, "status"], {
-    cwd: repo,
-    env: buildEnv(binDir)
-  });
+  const result = run("node", [STOP_HOOK], { cwd, env, input: JSON.stringify({ cwd, last_assistant_message: "Here is the status you asked for." }) });
 
   assert.equal(result.status, 0, result.stderr);
-  assert.match(result.stdout, /Session runtime: shared session/);
+  assert.equal(result.stdout.trim(), "", "a narrated ALLOW must not block the session");
 });
 
-test("setup and status honor --cwd when reading shared session runtime", () => {
-  const targetWorkspace = makeTempDir();
-  const invocationWorkspace = makeTempDir();
-
-  saveBrokerSession(targetWorkspace, {
-    endpoint: "unix:/tmp/fake-broker.sock"
+test("buildAgyHeadlessArgs keeps the prompt off argv and pins the policy", async () => {
+  const { buildAgyHeadlessArgs, buildPermissionSettings, buildPromptMessage } = await import(RUNTIME);
+  const settings = buildPermissionSettings({ write: false, readOnlyRoots: ["/tmp"] });
+  const args = buildAgyHeadlessArgs({
+    settings,
+    model: "gemini-fake-high",
+    effort: "high",
+    resumeSessionId: "abc-123",
+    logFile: "/tmp/agy.log"
   });
+  assert.ok(!args.includes("-p"));
+  assert.equal(args[args.indexOf("--conversation") + 1], "abc-123");
+  assert.equal(args[args.indexOf("--model") + 1], "gemini-fake-high");
+  assert.equal(args[args.indexOf("--effort") + 1], "high");
+  assert.equal(args[args.indexOf("--log-file") + 1], "/tmp/agy.log");
+  assert.deepEqual(JSON.parse(args[args.indexOf("--settings") + 1]), settings);
 
-  const status = run("node", [SCRIPT, "status", "--cwd", targetWorkspace], {
-    cwd: invocationWorkspace
-  });
-  assert.equal(status.status, 0, status.stderr);
-  assert.match(status.stdout, /Session runtime: shared session/);
+  const message = JSON.parse(buildPromptMessage("--looks like a flag\nand spans lines"));
+  assert.deepEqual(message, { event: "user", message: { content: "--looks like a flag\nand spans lines" } });
+});
 
-  const setup = run("node", [SCRIPT, "setup", "--cwd", targetWorkspace, "--json"], {
-    cwd: invocationWorkspace
-  });
-  assert.equal(setup.status, 0, setup.stderr);
-  const payload = JSON.parse(setup.stdout);
-  assert.equal(payload.sessionRuntime.mode, "shared");
-  assert.equal(payload.sessionRuntime.endpoint, "unix:/tmp/fake-broker.sock");
+/**
+ * The native reviewer builds its own prompt, so the range has to be pinned
+ * there too. Handing it only a base branch name is what let it reach for
+ * `git diff <base>` and review upstream work the branch merely merged in.
+ */
+test("native branch review pins the commit range and file list in its prompt", () => {
+  const { binDir, env } = setupFake("review-ok");
+
+  const cwd = makeTempDir("agy-repo-");
+  initGitRepo(cwd);
+  fs.writeFileSync(path.join(cwd, "base.js"), "export const base = 1;\n");
+  run("git", ["add", "base.js"], { cwd });
+  run("git", ["commit", "-m", "base"], { cwd });
+  run("git", ["update-ref", "refs/remotes/origin/main", "HEAD"], { cwd });
+  run("git", ["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main"], { cwd });
+  run("git", ["checkout", "-b", "feature/native"], { cwd });
+  fs.writeFileSync(path.join(cwd, "feature.js"), "export const feature = 1;\n");
+  run("git", ["add", "feature.js"], { cwd });
+  run("git", ["commit", "-m", "feature"], { cwd });
+
+  const result = run("node", [SCRIPT, "review", "--json"], { cwd, env });
+  assert.equal(result.status, 0, result.stderr + result.stdout);
+
+  const mergeBase = run("git", ["merge-base", "HEAD", "origin/main"], { cwd }).stdout.trim();
+  const prompt = fakeState(binDir).lastPrompt;
+
+  assert.match(prompt, new RegExp(`git diff ${mergeBase}\\.\\.HEAD`), "the exact range must be named");
+  assert.match(prompt, /Only these 1 file\(s\) are in scope: feature\.js/);
+  assert.match(prompt, /This is a read-only session/);
 });
