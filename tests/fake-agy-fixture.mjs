@@ -28,6 +28,11 @@ const crypto = require("node:crypto");
 
 const STATE_PATH = ${JSON.stringify(statePath)};
 const BEHAVIOR = ${JSON.stringify(behavior)};
+const CHECKS = {
+  sabotage: { status: "clear", evidence: "src/main.ts:12 returns the computed value and still propagates errors." },
+  artificial_limits: { status: "clear", evidence: "src/main.ts:13 processes all input rows even beyond the batch size." }
+};
+if (BEHAVIOR === "missing-limit-check") delete CHECKS.artificial_limits;
 
 function loadState() {
   if (!fs.existsSync(STATE_PATH)) {
@@ -245,6 +250,7 @@ const isReview = isAdversarial || isNativeReview || isReemit || isRestate || isD
 
 const REVIEW_OBJECT = {
   verdict: "needs-attention",
+  integrity_checks: CHECKS,
   summary: "Found one material issue in the change set.",
   findings: [
     {
@@ -269,14 +275,15 @@ const NATIVE_REVIEW_TEXT = [
   "- [high] Missing null check (src/main.ts:12-18)",
   "  The new parser assumes input is always present."
 ].join("\\n");
-const PLACEHOLDER_REVIEW = { verdict: "needs-attention", summary: "PLACEHOLDER", findings: [], next_steps: [] };
+const PLACEHOLDER_REVIEW = { integrity_checks: CHECKS, verdict: "needs-attention", summary: "PLACEHOLDER", findings: [], next_steps: [] };
 const NARRATED_REVIEW = {
   verdict: "needs-attention",
+  integrity_checks: CHECKS,
   summary: "Adversarial review of branch vs trunk: investigating those paths for data-correctness hazards before any ship call.",
   findings: [],
   next_steps: []
 };
-const BLIND_APPROVAL = { verdict: "approve", summary: "Nothing here looks risky.", findings: [], next_steps: [] };
+const BLIND_APPROVAL = { integrity_checks: CHECKS, verdict: "approve", summary: "Nothing here looks risky.", findings: [], next_steps: [] };
 
 function answerReview() {
   if (isNativeReview || (isDeniedFollowUp && !/JSON object/.test(text))) {
@@ -492,6 +499,7 @@ if (BEHAVIOR === "review-missing-fields") {
     tool("view_file", { AbsolutePath: path.join(cwd, "src/main.ts") }, "1 lines");
     say(JSON.stringify({
       verdict: "needs-attention",
+      integrity_checks: CHECKS,
       summary: "Found one material issue in the change set.",
       findings: [{ title: "Missing null check", body: "The new parser assumes input is always present.", file: "src/main.ts", line_start: 12, line_end: 18, recommendation: "Guard against null input before parsing." }],
       next_steps: ["Add a unit test for empty input."]
@@ -510,7 +518,7 @@ if (BEHAVIOR === "review-sandbox-unavailable" || BEHAVIOR === "review-writes-fil
   finish();
 }
 
-if (BEHAVIOR === "review-blind-approve" || BEHAVIOR === "review-blind-always") {
+if (BEHAVIOR === "review-blind-approve" || BEHAVIOR === "review-blind-always" || BEHAVIOR === "missing-limit-check") {
   // An approval written from the file list: no tool call, then a clean bill.
   // "blind-approve" looks properly once sent back; "blind-always" never does.
   if (resumed && BEHAVIOR === "review-blind-approve") {

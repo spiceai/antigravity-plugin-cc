@@ -6,6 +6,7 @@ import path from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
 
+import { integrityError } from "./lib/review-integrity.mjs";
 import { parseArgs, splitRawArgumentString } from "./lib/args.mjs";
 import {
   buildDeniedCommandPrompt,
@@ -283,6 +284,7 @@ const REVIEW_REEMIT_PROMPT = [
   "Your previous answer could not be read as a single JSON object.",
   "Re-emit the completed review now as exactly one JSON object matching the schema.",
   "Output only that object: no prose, no code fences, no progress updates, and no second copy.",
+  "Preserve both integrity_checks and every supported finding. Mark any incomplete check unverified with a finding.",
   "Do not run any more tools — use the findings you already have."
 ].join("\n");
 
@@ -293,6 +295,7 @@ const REVIEW_REEMIT_PROMPT = [
 const REVIEW_RESTATE_PROMPT = [
   "Your previous answer was not a finished review: it was a placeholder, a description of work still in progress, or a verdict given without inspecting the change.",
   "If you have not yet inspected the change, do that now with your read-only tools: run git diff for the pinned scope, and read any listed file whose contents were not provided.",
+  "Complete the sabotage and artificial limits checks. Record evidence for each in integrity_checks. Only approve if both are clear and there are no findings.",
   "Then emit the finished review as exactly one JSON object matching the schema.",
   "The summary must be your actual assessment of the change, not a placeholder token and not a description of what you are about to do.",
   "Every concern you have must appear as a finding. Use verdict `needs-attention` only when you list at least one finding; if the change is genuinely clean, use `approve` and say why in the summary.",
@@ -493,7 +496,7 @@ function findUnusableReviewReason(review) {
 }
 
 /**
- * @param {{ schema?: object, requireInspection?: boolean }} [options]
+ * @param {{ schema?: object, hasChanges?: boolean, requireInspection?: boolean }} [options]
  *   `requireInspection`: the prompt did not carry the whole change and the
  *   session has not called a tool, so any answer was given blind.
  */
@@ -537,6 +540,14 @@ function parseReviewOutput(result, options = {}) {
         };
       }
       review.findings = whole;
+    }
+    // An incomplete assessment is substantive. A formatting-only retry has
+    // no tools and cannot establish whether either check actually passed.
+    if (!validateReviewResultShape(review)) {
+      const problem = integrityError(review, options.hasChanges);
+      if (problem) {
+        return { ...parsed, parsed: null, parseError: problem, integrityError: problem };
+      }
     }
     const malformedReason = findMalformedReviewReason(review, options.schema);
     if (malformedReason) {
@@ -774,7 +785,12 @@ async function executeReviewRun(request) {
   const denials = [...(result.denials ?? [])];
   const requireInspection = !context.inlinedEverything;
   let inspected = hasToolCalls(result);
-  let parsed = parseReviewOutput(result, { schema, requireInspection: requireInspection && !inspected });
+  const parseTurn = (turn) => parseReviewOutput(turn, {
+    schema,
+    hasChanges: context.fileCount > 0,
+    requireInspection: requireInspection && !inspected
+  });
+  let parsed = parseTurn(result);
 
   // A stub, an answer given without looking at a change that was not in the
   // prompt, or a turn that a denied command cut short all mean the
@@ -800,7 +816,7 @@ async function executeReviewRun(request) {
     sandboxOutcomes.push(restated.sandbox);
     denials.push(...(restated.denials ?? []));
     result = { ...restated, reasoningSummary: [...result.reasoningSummary, ...restated.reasoningSummary] };
-    parsed = parseReviewOutput(result, { schema, requireInspection: requireInspection && !inspected });
+    parsed = parseTurn(result);
   }
 
   // The answer can still arrive wrapped in prose, fenced, trailing an earlier
@@ -815,7 +831,7 @@ async function executeReviewRun(request) {
   // possible output for a review tool. Asking for the answer again costs one
   // cheap turn and yields something the model actually said, so the salvage is
   // only kept when the retry cannot do better.
-  if (!parsed.unusableContent && (!parsed.parsed || parsed.recovered) && result.threadId) {
+  if (!parsed.integrityError && !parsed.unusableContent && (!parsed.parsed || parsed.recovered) && result.threadId) {
     request.onProgress?.(
       parsed.recovered
         ? "Antigravity's JSON was incomplete and had to be repaired. Asking it to restate the review."
@@ -828,11 +844,12 @@ async function executeReviewRun(request) {
     });
     sandboxOutcomes.push(retry.sandbox);
     denials.push(...(retry.denials ?? []));
-    const retryParsed = parseReviewOutput(retry, { schema, requireInspection: requireInspection && !inspected });
+    const retryParsed = parseTurn(retry);
     // Take the retry when it is a clean parse. When it also had to be salvaged
     // it is no more trustworthy than what we already had, so it only wins if the
     // first attempt produced nothing usable at all.
-    const retryIsBetter = retryParsed.parsed && (!retryParsed.recovered || !parsed.parsed);
+    const retryIsBetter = (retryParsed.parsed && (!retryParsed.recovered || !parsed.parsed)) ||
+      (retryParsed.integrityError && !parsed.parsed);
     if (retryIsBetter) {
       result = { ...retry, reasoningSummary: result.reasoningSummary };
       parsed = retryParsed;
@@ -871,6 +888,7 @@ async function executeReviewRun(request) {
     result: parsed.parsed,
     rawOutput: parsed.rawOutput,
     parseError: parsed.parseError,
+    integrityError: parsed.integrityError ?? null,
     recovered: parsed.recovered ?? null,
     stopReason: result.stopReason ?? null,
     reasoningSummary: result.reasoningSummary
