@@ -136,6 +136,9 @@ forwarder design, same companion structure, differing only in which CLI it
 drives. That makes Codex the natural control: anything Antigravity does worse on
 the same prompt is a **retarget regression**, not a limit of the design.
 
+The Codex comparison uses `../codex-plugin-cc/plugins/codex` relative to the repository root.
+Clone [Spice AI’s Codex fork](https://github.com/spiceai/codex-plugin-cc) alongside this checkout or set `CODEX_PLUGIN_DIR` to the plugin directory.
+
 ```bash
 node evals/run-evals.mjs --provider antigravity --suite ab-evals.json --config with_plugin
 node evals/run-evals.mjs --provider codex       --suite ab-evals.json --config with_plugin
@@ -145,8 +148,7 @@ node evals/run-evals.mjs --provider codex       --suite ab-evals.json --config w
 deliver — delegation reaches the CLI, the forwarder stays thin, the fix lands,
 the output reaches the user, review changes nothing. Provider-specific flags
 live in `evals.json` instead. `providers.mjs` supplies the per-provider plugin
-path (set `CODEX_PLUGIN_DIR` if your Codex plugin is not in the default cache
-location), rescue-agent name, CLI binary, progress marker, and the predicate for
+path, rescue-agent name, CLI binary, progress marker, and the predicate for
 "this argv is a real model turn". Placeholders `{{PROVIDER}}`,
 `{{RESCUE_AGENT}}`, and `{{PROGRESS_MARKER}}` are substituted per provider.
 

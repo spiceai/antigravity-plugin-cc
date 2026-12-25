@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.1.0
+
+- Return the engine and job ID in review JSON. Pin branch adversarial reviews to the reported head, base and merge-base commits.
+- Keep session data separate across review plugins and remove only the ending session's jobs and logs.
+
 ## 1.0.0
 
 First release of the Antigravity plugin: OpenAI's Codex plugin for Claude Code,
