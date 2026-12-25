@@ -144,6 +144,8 @@ node evals/run-evals.mjs --provider antigravity --suite ab-evals.json --config w
 node evals/run-evals.mjs --provider codex       --suite ab-evals.json --config with_plugin
 ```
 
+For just the adversarial checks, append `--eval ab-integrity-regression --eval ab-integrity-pagination` to either command. Both runs ask for a naming review. One change silently drops rows after the first page and reports rejected writes as successful. The other uses the same page size and completes every write. The grader checks both assessments, the verdict, and that the checkout stayed unchanged.
+
 `ab-evals.json` holds only outcome-level assertions both plugins claim to
 deliver — delegation reaches the CLI, the forwarder stays thin, the fix lands,
 the output reaches the user, review changes nothing. Provider-specific flags
