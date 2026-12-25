@@ -135,6 +135,24 @@ Examples:
 
 This command is read-only. It does not fix code. See [How reviews stay read-only](#how-reviews-stay-read-only).
 
+### Review results for automation
+
+From the checkout being reviewed, run the installed companion with the path to its plugin directory in `PLUGIN_ROOT`.
+Fetch the PR base first and replace `origin/main` with that remote branch.
+
+```bash
+node "$PLUGIN_ROOT/scripts/antigravity-companion.mjs" adversarial-review --base origin/main --wait --json
+```
+
+Both `review --json` and `adversarial-review --json` return `engine` and the exact `jobId` stored for that invocation.
+Use `result <jobId> --json` to retrieve it while the job is retained. Concurrent reviews can finish in any order.
+
+For a branch adversarial review, `context.head`, `context.baseSha` and `context.mergeBase` identify the commits used to build the diff.
+Check the process exit code and those commits before using `result.verdict` and `result.findings`.
+A `needs-attention` review can exit zero. A failed invocation provides no approval.
+
+The session hook exports `ANTIGRAVITY_COMPANION_PLUGIN_DATA` for this plugin. Standalone calls can still use `CLAUDE_PLUGIN_DATA` with a dedicated directory.
+
 ### `/antigravity:rescue`
 
 Hands a task to Antigravity through the `antigravity:antigravity-rescue` subagent.

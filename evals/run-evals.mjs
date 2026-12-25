@@ -53,7 +53,10 @@ function buildPluginIsolationSettings() {
   // Known provider surfaces from their public marketplaces, in case the
   // settings file cannot be read at all; any other installed copy is caught by
   // the enabledPlugins sweep below.
-  for (const name of ["antigravity@spiceai-antigravity", "grok@xai-grok", "codex@openai-codex"]) {
+  for (const name of [
+    "antigravity@spiceai-antigravity", "grok@xai-grok", "codex@openai-codex", "codex@spiceai-codex",
+    "antigravity@spicehq", "grok@spicehq", "codex@spicehq"
+  ]) {
     disabled[name] = false;
   }
   for (const dir of [process.env.CLAUDE_CONFIG_DIR, path.join(os.homedir(), ".claude")].filter(Boolean)) {

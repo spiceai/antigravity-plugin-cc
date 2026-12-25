@@ -88,8 +88,8 @@ function printUsage() {
     [
       "Usage:",
       "  node scripts/antigravity-companion.mjs setup [--enable-review-gate|--disable-review-gate] [--json]",
-      "  node scripts/antigravity-companion.mjs review [--wait|--background] [--base <ref>] [--scope <auto|working-tree|branch>] [--model <model>]",
-      "  node scripts/antigravity-companion.mjs adversarial-review [--wait|--background] [--base <ref>] [--scope <auto|working-tree|branch>] [--model <model>] [focus text]",
+      "  node scripts/antigravity-companion.mjs review [--wait|--background] [--json] [--base <ref>] [--scope <auto|working-tree|branch>] [--model <model>]",
+      "  node scripts/antigravity-companion.mjs adversarial-review [--wait|--background] [--json] [--base <ref>] [--scope <auto|working-tree|branch>] [--model <model>] [focus text]",
       "  node scripts/antigravity-companion.mjs task [--background] [--write] [--resume-last|--resume|--fresh] [--model <model>] [--effort <low|medium|high|xhigh|max>] [prompt]",
       "  node scripts/antigravity-companion.mjs transfer [--source <claude-jsonl>] [--json]",
       "  node scripts/antigravity-companion.mjs status [job-id] [--all] [--json]",
@@ -700,6 +700,8 @@ async function executeReviewRun(request) {
     const treeCheck = diffWorkingTreeFingerprints(treeBefore, fingerprintWorkingTree(repoRoot));
     const workingTreeChanges = treeCheck.changed;
     const payload = {
+      engine: "antigravity",
+      jobId: request.jobId,
       review: reviewName,
       target,
       threadId: result.threadId,
@@ -840,13 +842,20 @@ async function executeReviewRun(request) {
   const workingTreeChanges = treeCheck.changed;
   const sandbox = worstSandboxOutcome(sandboxOutcomes);
   const payload = {
+    engine: "antigravity",
+    jobId: request.jobId,
     review: reviewName,
     target,
     threadId: result.threadId,
     context: {
       repoRoot: context.repoRoot,
       branch: context.branch,
-      summary: context.summary
+      summary: context.summary,
+      ...(context.comparison && {
+        head: context.comparison.head,
+        baseSha: context.comparison.baseSha,
+        mergeBase: context.comparison.mergeBase
+      })
     },
     sandbox,
     denials,
@@ -1267,6 +1276,7 @@ async function handleReviewCommand(argv, config) {
     job,
     (progress) =>
       executeReviewRun({
+        jobId: job.id,
         cwd,
         base: options.base,
         scope: options.scope,

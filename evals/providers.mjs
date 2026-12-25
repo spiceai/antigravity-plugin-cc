@@ -40,9 +40,7 @@ export const PROVIDERS = {
   codex: {
     id: "codex",
     label: "codex",
-    // The installed Codex plugin; override when it lives elsewhere or the
-    // version differs.
-    pluginDir: process.env.CODEX_PLUGIN_DIR || path.join(os.homedir(), ".claude", "plugins", "cache", "openai-codex", "codex", "1.0.6"),
+    pluginDir: process.env.CODEX_PLUGIN_DIR || path.join(REPO_ROOT, "..", "codex-plugin-cc", "plugins", "codex"),
     rescueAgent: "codex:codex-rescue",
     binName: "codex",
     realBinEnvVar: "CODEX_REAL_BIN",
